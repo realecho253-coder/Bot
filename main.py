@@ -27,8 +27,11 @@ class Bot(discord.Client):
         self.deploy_task = asyncio.create_task(deployment_notice())
         self.worker = asyncio.create_task(poll())
     async def close(self):
-        if hasattr(self, "worker"):
-            self.worker.cancel()
+        for task_name in ("worker", "deploy_task"):
+            task = getattr(self, task_name, None)
+            if task is not None:
+                task.cancel()
+                await asyncio.gather(task, return_exceptions=True)
         if hasattr(self, "http_session"):
             await self.http_session.close()
         await super().close()
@@ -267,25 +270,55 @@ async def delete(i: discord.Interaction, asset_id: str, confirm: bool = False):
 @tree.error
 async def error(i, exc):
     logging.error("Command failed: %s", type(exc).__name__)
-    msg = str(getattr(exc, "original", exc))[:800].replace(KEY, "[redacted]")
+    original = getattr(exc, "original", exc)
+    msg = f"Discord HTTP {original.status}" if isinstance(original, discord.HTTPException) else str(original)[:300].replace(KEY, "[redacted]")
+    if "<html" in msg.lower() or "<!doctype" in msg.lower():
+        msg = "External API returned an HTML error page."
     if i.response.is_done():
         await i.followup.send("Error: " + msg, ephemeral=True)
     else:
         await i.response.send_message("Error: " + msg, ephemeral=True)
 
 async def health(request):
-    return web.Response(text="OK" if bot.is_ready() else "WAIT", status=200 if bot.is_ready() else 503, headers={"Cache-Control": "no-store"})
+    return web.Response(text="OK" if bot.is_ready() else "WAIT", status=200, headers={"Cache-Control": "no-store"})
+
+async def readiness(request):
+    return web.Response(text="OK" if bot.is_ready() else "WAIT", status=200 if bot.is_ready() else 503)
 
 async def main():
     app = web.Application()
     app.router.add_get("/health", health)
     app.router.add_get("/", health)
+    app.router.add_get("/ready", readiness)
     runner = web.AppRunner(app, access_log=None)
     await runner.setup()
     await web.TCPSite(runner, "0.0.0.0", int(os.getenv("PORT", "10000"))).start()
     try:
-        async with bot:
-            await bot.start(os.environ["DISCORD_TOKEN"])
+        delay = 900
+        while True:
+            try:
+                async with bot:
+                    await bot.start(os.environ["DISCORD_TOKEN"])
+                return
+            except discord.LoginFailure:
+                logging.error("Discord token rejected. Correct DISCORD_TOKEN and redeploy. No automatic login retries.")
+                await asyncio.Event().wait()
+            except Exception as exc:
+                status = getattr(exc, "status", None)
+                if status in (401, 403):
+                    logging.error("Discord access denied (HTTP %s). Check configuration before redeploying.", status)
+                    await asyncio.Event().wait()
+                wait = delay
+                response = getattr(exc, "response", None)
+                if response is not None:
+                    try:
+                        wait = max(wait, float(response.headers.get("Retry-After", "0")))
+                    except (ValueError, TypeError):
+                        pass
+                logging.warning("Discord startup failed (%s, HTTP %s). Waiting %.0f seconds before retry.", type(exc).__name__, status, wait)
+                await asyncio.sleep(wait)
+                bot.clear()
+                delay = min(delay * 2, 7200)
     finally:
         await runner.cleanup()
         await db.client.close()
