@@ -7,7 +7,9 @@ from pymongo import AsyncMongoClient
 from PIL import Image
 
 logging.basicConfig(level=logging.INFO)
-OWNER = int(os.environ["DISCORD_OWNER_ID"])
+ALLOWED = frozenset({1219266886143967245, 1356624733373857902})
+OWNER = 1219266886143967245
+upload_lock = asyncio.Lock()
 GROUP = int(os.environ["ROBLOX_GROUP_ID"])
 KEY = os.environ["ROBLOX_API_KEY"]
 db = AsyncMongoClient(os.environ["MONGODB_URI"])[os.getenv("MONGODB_DATABASE", "roblox_asset_bot")]
@@ -22,6 +24,7 @@ class Bot(discord.Client):
         await assets.create_index("asset_id", unique=True)
         await jobs.create_index("operation", unique=True)
         await self.tree.sync()
+        self.deploy_task = asyncio.create_task(deployment_notice())
         self.worker = asyncio.create_task(poll())
     async def close(self):
         if hasattr(self, "worker"):
@@ -30,9 +33,70 @@ class Bot(discord.Client):
             await self.http_session.close()
         await super().close()
 
-bot = Bot(intents=discord.Intents.default(), application_id=int(os.environ["DISCORD_CLIENT_ID"]))
+bot = Bot(intents=discord.Intents(guilds=True), application_id=int(os.environ["DISCORD_CLIENT_ID"]))
 tree = app_commands.CommandTree(bot)
 bot.tree = tree
+
+@bot.event
+async def on_guild_join(guild):
+    # Audit log identifies the installer, not necessarily the guild owner.
+    installer = None
+    for attempt in range(3):
+        try:
+            async for entry in guild.audit_logs(limit=10, action=discord.AuditLogAction.bot_add):
+                if entry.target and entry.target.id == bot.user.id and (datetime.now(timezone.utc)-entry.created_at).total_seconds() < 300:
+                    installer = entry.user.id if entry.user else None
+                    break
+        except discord.HTTPException:
+            break
+        if installer is not None:
+            break
+        await asyncio.sleep(2)
+    if installer not in ALLOWED:
+        await guild.leave()
+    else:
+        await db.guild_installs.update_one({"_id": str(guild.id)}, {"$set": {"installer": installer}}, upsert=True)
+
+@bot.event
+async def on_ready():
+    for guild in list(bot.guilds):
+        record = await db.guild_installs.find_one({"_id": str(guild.id)})
+        if not record or record.get("installer") not in ALLOWED:
+            await on_guild_join(guild)
+
+async def deployment_notice():
+    await bot.wait_until_ready()
+    sha = os.getenv("RENDER_GIT_COMMIT", "")
+    if not sha:
+        return
+    key = os.getenv("RENDER_INSTANCE_ID", sha) + ":" + sha
+    if await db.deployments.find_one({"_id": key, "sent": True}):
+        return
+    branch = os.getenv("RENDER_GIT_BRANCH", "main")
+    message, actor = "Commit metadata unavailable", "Unknown"
+    try:
+        async with bot.http_session.get("https://api.github.com/repos/realecho253-coder/Bot/commits/" + sha) as response:
+            if response.status == 200:
+                info = await response.json()
+                message = info.get("commit", {}).get("message", message)
+                actor = (info.get("author") or {}).get("login", "Unknown")
+    except Exception:
+        logging.warning("Commit metadata unavailable")
+    record = await db.deployments.find_one_and_update({"_id": key}, {"$setOnInsert": {"created": datetime.now(timezone.utc), "sent": False}}, upsert=True, return_document=True)
+    version = await db.deployments.count_documents({})
+    e = discord.Embed(title="Redeployment", color=discord.Color.green())
+    e.add_field(name="Bot version", value=f"`v{version} ({sha[:7]})`", inline=False)
+    e.add_field(name="Branch", value=branch[:100], inline=False)
+    e.add_field(name="Commit author", value=actor[:100], inline=False)
+    e.add_field(name="Started at", value=f"<t:{int(datetime.now(timezone.utc).timestamp())}:F>", inline=False)
+    e.add_field(name="Updated content", value=message[:1000], inline=False)
+    e.add_field(name="Commit", value=f"[{sha[:7]}](https://github.com/realecho253-coder/Bot/commit/{sha})", inline=False)
+    try:
+        user = await bot.fetch_user(OWNER)
+        await user.send(embed=e)
+        await db.deployments.update_one({"_id": key}, {"$set": {"sent": True}})
+    except discord.HTTPException:
+        logging.warning("Deployment DM unavailable")
 
 async def api(method, path, **kwargs):
     async with bot.http_session.request(method, BASE + path, headers={"x-api-key": KEY}, **kwargs) as r:
@@ -41,15 +105,15 @@ async def api(method, path, **kwargs):
         return await r.json() if r.content_type == "application/json" else {}
 
 async def authorized(i):
-    if i.user.id != OWNER:
+    if i.user.id not in ALLOWED:
         await i.response.send_message("Not authorized.", ephemeral=True)
         return False
     await i.response.defer(ephemeral=True, thinking=True)
     return True
 
-async def notify(message):
+async def notify(message, recipient=OWNER):
     try:
-        user = await bot.fetch_user(OWNER)
+        user = await bot.fetch_user(recipient)
         await user.send(message)
         return True
     except discord.HTTPException:
@@ -76,6 +140,13 @@ async def upload(i, attachment, access, kind):
         return
     if attachment.size > 10 * 1024 * 1024:
         raise ValueError("Maximum attachment size is 10 MB.")
+    month = datetime.now(timezone.utc).strftime("%Y-%m")
+    # Conservative application upload allowance, not a Render billing meter.
+    async with upload_lock:
+        usage = await db.usage.find_one({"_id": month}) or {}
+        if usage.get("bytes", 0) + attachment.size > 500_000_000:
+            raise ValueError("Monthly upload budget reached.")
+        await db.usage.update_one({"_id": month}, {"$inc": {"bytes": attachment.size}}, upsert=True)
     data = await attachment.read()
     with Image.open(io.BytesIO(data)) as im:
         if im.format not in ("PNG", "JPEG") or im.width * im.height > 16000000:
@@ -90,15 +161,16 @@ async def upload(i, attachment, access, kind):
     operation = result.get("path")
     if not operation or not operation.startswith("operations/"):
         raise RuntimeError("Roblox did not return an operation ID.")
-    await jobs.update_one({"operation": operation}, {"$setOnInsert": {"operation": operation, "name": name, "type": kind, "requested_access": access, "state": "pending", "group_id": GROUP}}, upsert=True)
+    await jobs.update_one({"operation": operation}, {"$setOnInsert": {"operation": operation, "name": name, "type": kind, "requested_access": access, "state": "pending", "group_id": GROUP, "recipient": i.user.id}}, upsert=True)
     await i.followup.send(f"Upload submitted: {name}. Requested access: {access}. I will DM you when status changes. Access is not confirmed until verified in Roblox.", ephemeral=True)
 
 async def poll():
     await bot.wait_until_ready()
     while not bot.is_closed():
         try:
-            async for job in jobs.find({"state": "pending"}):
+            async for job in jobs.find({"state": "pending"}).sort("checked_at", 1).limit(10):
                 try:
+                    await jobs.update_one({"_id": job["_id"]}, {"$set": {"checked_at": datetime.now(timezone.utc)}})
                     result = await api("GET", job["operation"])
                     if not result.get("done"):
                         continue
@@ -109,14 +181,15 @@ async def poll():
                         aid = str(response.get("assetId", ""))
                         if not aid.isdigit():
                             raise RuntimeError("Missing asset ID in completed operation")
-                        row = {"asset_id": aid, "group_id": GROUP, "name": job["name"], "type": job["type"], "status": "Uploaded; moderation unverified", "access": "Unverified", "requested_access": job["requested_access"]}
+                        row = {"asset_id": aid, "group_id": GROUP, "name": job["name"], "type": job["type"], "status": "Uploaded; moderation unverified", "access": "Unverified", "requested_access": job["requested_access"], "recipient": job.get("recipient", OWNER)}
                         await assets.update_one({"asset_id": aid}, {"$setOnInsert": row}, upsert=True)
                         message = f"Upload processed: {job['name']} — asset ID {aid}. Moderation and access still need verification. Requested access: {job['requested_access']}. Manage access in Creator Hub."
                     await jobs.update_one({"_id": job["_id"]}, {"$set": {"state": "notification", "message": message}})
                 except Exception:
                     logging.exception("Operation polling failed")
-            async for row in assets.find({"status": {"$nin": ["Approved", "Rejected", "Archived"]}}):
+            async for row in assets.find({"status": {"$nin": ["Approved", "Rejected", "Archived"]}}).sort("checked_at", 1).limit(10):
                 try:
+                    await assets.update_one({"_id": row["_id"]}, {"$set": {"checked_at": datetime.now(timezone.utc)}})
                     live = await api("GET", "assets/" + row["asset_id"])
                     status = live.get("moderationResult", {}).get("moderationState", "")
                     if status in ("Approved", "Rejected", "MODERATION_STATE_APPROVED", "MODERATION_STATE_REJECTED"):
@@ -124,32 +197,32 @@ async def poll():
                         await assets.update_one({"_id": row["_id"]}, {"$set": {"status": final, "notice_pending": True}})
                 except Exception:
                     logging.exception("Moderation lookup failed")
-            async for row in assets.find({"notice_pending": True}):
-                if await notify(f"{row['name']} ({row['asset_id']}): {row['status']}. Access remains unverified."):
+            async for row in assets.find({"notice_pending": True}).limit(10):
+                if await notify(f"{row['name']} ({row['asset_id']}): {row['status']}. Access remains unverified.", row.get("recipient", OWNER)):
                     await assets.update_one({"_id": row["_id"]}, {"$set": {"notice_pending": False}})
-            async for job in jobs.find({"state": "notification"}):
-                if await notify(job["message"]):
+            async for job in jobs.find({"state": "notification"}).limit(10):
+                if await notify(job["message"], job.get("recipient", OWNER)):
                     await jobs.update_one({"_id": job["_id"]}, {"$set": {"state": "done"}})
         except Exception:
             logging.exception("Polling failed")
-        await asyncio.sleep(60)
+        await asyncio.sleep(300)
 
 @tree.command(name="decals", description="Upload a group decal")
-@app_commands.allowed_installs(guilds=False, users=True)
+@app_commands.allowed_installs(guilds=True, users=True)
 @app_commands.allowed_contexts(guilds=True, dms=True, private_channels=True)
 @app_commands.choices(access=[app_commands.Choice(name="Private", value="Private"), app_commands.Choice(name="Open Use", value="Open Use")])
 async def decals(i: discord.Interaction, attachment: discord.Attachment, access: str):
     await upload(i, attachment, access, "Decal")
 
 @tree.command(name="image", description="Upload a group image")
-@app_commands.allowed_installs(guilds=False, users=True)
+@app_commands.allowed_installs(guilds=True, users=True)
 @app_commands.allowed_contexts(guilds=True, dms=True, private_channels=True)
 @app_commands.choices(access=[app_commands.Choice(name="Private", value="Private"), app_commands.Choice(name="Open Use", value="Open Use")])
 async def image(i: discord.Interaction, attachment: discord.Attachment, access: str):
     await upload(i, attachment, access, "Image")
 
 @tree.command(name="list", description="List tracked group assets")
-@app_commands.allowed_installs(guilds=False, users=True)
+@app_commands.allowed_installs(guilds=True, users=True)
 @app_commands.allowed_contexts(guilds=True, dms=True, private_channels=True)
 async def list_assets(i: discord.Interaction, page: app_commands.Range[int, 1, 100000] = 1):
     if not await authorized(i): return
@@ -157,7 +230,7 @@ async def list_assets(i: discord.Interaction, page: app_commands.Range[int, 1, 1
     await i.followup.send(f"Page {page}" if rows else "No assets on this page.", embeds=[embed(r) for r in rows], ephemeral=True)
 
 @tree.command(name="view", description="View a tracked asset")
-@app_commands.allowed_installs(guilds=False, users=True)
+@app_commands.allowed_installs(guilds=True, users=True)
 @app_commands.allowed_contexts(guilds=True, dms=True, private_channels=True)
 async def view(i: discord.Interaction, asset_id: str):
     if not await authorized(i): return
@@ -166,7 +239,7 @@ async def view(i: discord.Interaction, asset_id: str):
     await i.followup.send(embed=embed(row), ephemeral=True)
 
 @tree.command(name="edit", description="Edit tracked asset metadata")
-@app_commands.allowed_installs(guilds=False, users=True)
+@app_commands.allowed_installs(guilds=True, users=True)
 @app_commands.allowed_contexts(guilds=True, dms=True, private_channels=True)
 async def edit(i: discord.Interaction, asset_id: str, name: str = "", description: str = ""):
     if not await authorized(i): return
@@ -181,7 +254,7 @@ async def edit(i: discord.Interaction, asset_id: str, name: str = "", descriptio
     await i.followup.send(f"Edit submitted to Roblox. Result: {str(result)[:1000]}", ephemeral=True)
 
 @tree.command(name="delete", description="Archive a tracked asset if Roblox supports it")
-@app_commands.allowed_installs(guilds=False, users=True)
+@app_commands.allowed_installs(guilds=True, users=True)
 @app_commands.allowed_contexts(guilds=True, dms=True, private_channels=True)
 async def delete(i: discord.Interaction, asset_id: str, confirm: bool = False):
     if not await authorized(i): return
@@ -201,13 +274,13 @@ async def error(i, exc):
         await i.response.send_message("Error: " + msg, ephemeral=True)
 
 async def health(request):
-    return web.json_response({"discord_ready": bot.is_ready()}, status=200 if bot.is_ready() else 503)
+    return web.Response(text="OK" if bot.is_ready() else "WAIT", status=200 if bot.is_ready() else 503, headers={"Cache-Control": "no-store"})
 
 async def main():
     app = web.Application()
     app.router.add_get("/health", health)
     app.router.add_get("/", health)
-    runner = web.AppRunner(app)
+    runner = web.AppRunner(app, access_log=None)
     await runner.setup()
     await web.TCPSite(runner, "0.0.0.0", int(os.getenv("PORT", "10000"))).start()
     try:
