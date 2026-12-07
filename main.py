@@ -56,9 +56,14 @@ async def on_guild_join(guild):
             break
         await asyncio.sleep(2)
     if installer not in ALLOWED:
+        await db.guild_installs.delete_one({"_id": str(guild.id)})
         await guild.leave()
     else:
         await db.guild_installs.update_one({"_id": str(guild.id)}, {"$set": {"installer": installer}}, upsert=True)
+
+@bot.event
+async def on_guild_remove(guild):
+    await db.guild_installs.delete_one({"_id": str(guild.id)})
 
 @bot.event
 async def on_ready():
@@ -104,12 +109,27 @@ async def deployment_notice():
 async def api(method, path, **kwargs):
     async with bot.http_session.request(method, BASE + path, headers={"x-api-key": KEY}, **kwargs) as r:
         if r.status >= 400:
-            raise RuntimeError(f"Roblox API HTTP {r.status}: {(await r.text())[:500]}")
+            raise ValueError(f"Roblox API HTTP {r.status}. Please check API permissions or try again later.")
         return await r.json() if r.content_type == "application/json" else {}
+
+def panel(title, message, color=discord.Color.blurple()):
+    e = discord.Embed(title=title, description=str(message)[:4000], color=color)
+    e.set_footer(text="Roblox Asset Manager")
+    return e
+
+async def reply(i, title, message, color=discord.Color.blurple()):
+    e = panel(title, message, color)
+    if i.response.is_done():
+        await i.followup.send(embed=e, ephemeral=True)
+    else:
+        await i.response.send_message(embed=e, ephemeral=True)
 
 async def authorized(i):
     if i.user.id not in ALLOWED:
-        await i.response.send_message("Not authorized.", ephemeral=True)
+        await reply(i, "Access denied", "Only authorized accounts can use this app.", discord.Color.red())
+        return False
+    if i.guild_id and i.guild and not await db.guild_installs.find_one({"_id": str(i.guild_id), "installer": {"$in": list(ALLOWED)}}):
+        await reply(i, "Server not verified", "This server installation is not authorized.", discord.Color.red())
         return False
     await i.response.defer(ephemeral=True, thinking=True)
     return True
@@ -117,12 +137,14 @@ async def authorized(i):
 async def notify(message, recipient=OWNER):
     try:
         user = await bot.fetch_user(recipient)
-        await user.send(message)
+        await user.send(embed=panel("Asset status update", message))
         return True
     except discord.HTTPException:
         return False
 
 async def owned(asset_id):
+    if not asset_id.isascii() or not asset_id.isdigit() or len(asset_id) > 20:
+        raise ValueError("Enter a valid numeric asset ID.")
     row = await assets.find_one({"asset_id": asset_id, "group_id": GROUP})
     if not row:
         raise ValueError("Asset not tracked by this bot for your group.")
@@ -135,13 +157,15 @@ async def owned(asset_id):
 def embed(row):
     aid = row["asset_id"]
     e = discord.Embed(title=row.get("name", "Asset"), url=f"https://create.roblox.com/store/asset/{aid}", description=f"Asset ID: `{aid}`\nType: {row.get('type')}\nStatus: {row.get('status')}\nAccess: {row.get('access', 'Unverified')}")
+    e.color = discord.Color.blurple()
+    e.set_footer(text="Roblox Asset Manager")
     e.set_image(url=f"https://www.roblox.com/asset-thumbnail/image?assetId={aid}&width=420&height=420&format=png")
     return e
 
 async def upload(i, attachment, access, kind):
     if not await authorized(i):
         return
-    if attachment.size > 10 * 1024 * 1024:
+    if attachment.size <= 0 or attachment.size > 10 * 1024 * 1024:
         raise ValueError("Maximum attachment size is 10 MB.")
     month = datetime.now(timezone.utc).strftime("%Y-%m")
     # Conservative application upload allowance, not a Render billing meter.
@@ -151,11 +175,14 @@ async def upload(i, attachment, access, kind):
             raise ValueError("Monthly upload budget reached.")
         await db.usage.update_one({"_id": month}, {"$inc": {"bytes": attachment.size}}, upsert=True)
     data = await attachment.read()
-    with Image.open(io.BytesIO(data)) as im:
-        if im.format not in ("PNG", "JPEG") or im.width * im.height > 16000000:
-            raise ValueError("Use a PNG or JPEG under 16 megapixels.")
-        fmt = im.format
-        im.verify()
+    try:
+        with Image.open(io.BytesIO(data)) as im:
+            if im.format not in ("PNG", "JPEG") or im.width * im.height > 16000000:
+                raise ValueError("Use a PNG or JPEG under 16 megapixels.")
+            fmt = im.format
+            im.verify()
+    except (OSError, Image.DecompressionBombError):
+        raise ValueError("Invalid or oversized image.") from None
     name = attachment.filename.rsplit(".", 1)[0][:50] or "Image"
     form = FormData()
     form.add_field("request", json.dumps({"assetType": kind, "displayName": name, "description": "Uploaded through private asset manager", "creationContext": {"creator": {"groupId": str(GROUP)}}}), content_type="application/json")
@@ -165,7 +192,7 @@ async def upload(i, attachment, access, kind):
     if not operation or not operation.startswith("operations/"):
         raise RuntimeError("Roblox did not return an operation ID.")
     await jobs.update_one({"operation": operation}, {"$setOnInsert": {"operation": operation, "name": name, "type": kind, "requested_access": access, "state": "pending", "group_id": GROUP, "recipient": i.user.id}}, upsert=True)
-    await i.followup.send(f"Upload submitted: {name}. Requested access: {access}. I will DM you when status changes. Access is not confirmed until verified in Roblox.", ephemeral=True)
+    await reply(i, "Upload submitted", f"**Name:** {name}\n**Requested access:** {access}\n**Status:** Processing\nUpdates will arrive by DM. Access is not yet verified.", discord.Color.orange())
 
 async def poll():
     await bot.wait_until_ready()
@@ -189,7 +216,7 @@ async def poll():
                         message = f"Upload processed: {job['name']} — asset ID {aid}. Moderation and access still need verification. Requested access: {job['requested_access']}. Manage access in Creator Hub."
                     await jobs.update_one({"_id": job["_id"]}, {"$set": {"state": "notification", "message": message}})
                 except Exception:
-                    logging.exception("Operation polling failed")
+                    logging.warning("Operation polling failed; will retry")
             async for row in assets.find({"status": {"$nin": ["Approved", "Rejected", "Archived"]}}).sort("checked_at", 1).limit(10):
                 try:
                     await assets.update_one({"_id": row["_id"]}, {"$set": {"checked_at": datetime.now(timezone.utc)}})
@@ -199,7 +226,7 @@ async def poll():
                         final = "Approved" if status.lower().endswith("approved") else "Rejected"
                         await assets.update_one({"_id": row["_id"]}, {"$set": {"status": final, "notice_pending": True}})
                 except Exception:
-                    logging.exception("Moderation lookup failed")
+                    logging.warning("Moderation lookup failed; will retry")
             async for row in assets.find({"notice_pending": True}).limit(10):
                 if await notify(f"{row['name']} ({row['asset_id']}): {row['status']}. Access remains unverified.", row.get("recipient", OWNER)):
                     await assets.update_one({"_id": row["_id"]}, {"$set": {"notice_pending": False}})
@@ -207,7 +234,7 @@ async def poll():
                 if await notify(job["message"], job.get("recipient", OWNER)):
                     await jobs.update_one({"_id": job["_id"]}, {"$set": {"state": "done"}})
         except Exception:
-            logging.exception("Polling failed")
+            logging.warning("Polling failed; will retry")
         await asyncio.sleep(300)
 
 @tree.command(name="decals", description="Upload a group decal")
@@ -230,7 +257,7 @@ async def image(i: discord.Interaction, attachment: discord.Attachment, access: 
 async def list_assets(i: discord.Interaction, page: app_commands.Range[int, 1, 100000] = 1):
     if not await authorized(i): return
     rows = await assets.find({"group_id": GROUP}).sort("_id", -1).skip((page-1)*5).limit(5).to_list(length=5)
-    await i.followup.send(f"Page {page}" if rows else "No assets on this page.", embeds=[embed(r) for r in rows], ephemeral=True)
+    await i.followup.send(embeds=[panel("Asset library", f"Page {page}")] + [embed(r) for r in rows] if rows else [panel("Asset library", "No assets on this page.")], ephemeral=True)
 
 @tree.command(name="view", description="View a tracked asset")
 @app_commands.allowed_installs(guilds=True, users=True)
@@ -254,7 +281,7 @@ async def edit(i: discord.Interaction, asset_id: str, name: str = "", descriptio
     form = FormData()
     form.add_field("request", json.dumps(patch), content_type="application/json")
     result = await api("PATCH", f"assets/{asset_id}", params={"updateMask": ",".join(patch)}, data=form)
-    await i.followup.send(f"Edit submitted to Roblox. Result: {str(result)[:1000]}", ephemeral=True)
+    await reply(i, "Edit submitted", f"Asset ID: `{asset_id}`\nRoblox accepted the request. Final metadata is not yet verified.", discord.Color.orange())
 
 @tree.command(name="delete", description="Archive a tracked asset if Roblox supports it")
 @app_commands.allowed_installs(guilds=True, users=True)
@@ -263,21 +290,21 @@ async def delete(i: discord.Interaction, asset_id: str, confirm: bool = False):
     if not await authorized(i): return
     await owned(asset_id)
     if not confirm:
-        await i.followup.send("Archiving may affect experiences. Run again with confirm: True to request archiving.", ephemeral=True)
+        await reply(i, "Confirm archive", "Archiving may affect experiences. Run again with confirm: True.", discord.Color.orange())
         return
-    await i.followup.send(f"Automatic archiving is not enabled until the official endpoint is verified. Manage asset {asset_id} in Creator Hub.", ephemeral=True)
+    await reply(i, "Manual action required", f"Automatic archiving is unavailable. Manage asset `{asset_id}` in Creator Hub.", discord.Color.orange())
 
 @tree.error
 async def error(i, exc):
     logging.error("Command failed: %s", type(exc).__name__)
     original = getattr(exc, "original", exc)
-    msg = f"Discord HTTP {original.status}" if isinstance(original, discord.HTTPException) else str(original)[:300].replace(KEY, "[redacted]")
+    msg = f"Discord HTTP {original.status}" if isinstance(original, discord.HTTPException) else str(original)[:300] if isinstance(original, ValueError) else "An internal or external service error occurred. Try again later."
     if "<html" in msg.lower() or "<!doctype" in msg.lower():
         msg = "External API returned an HTML error page."
-    if i.response.is_done():
-        await i.followup.send("Error: " + msg, ephemeral=True)
-    else:
-        await i.response.send_message("Error: " + msg, ephemeral=True)
+    try:
+        await reply(i, "Request failed", msg, discord.Color.red())
+    except discord.HTTPException:
+        logging.warning("Could not deliver error embed")
 
 async def health(request):
     return web.Response(text="OK" if bot.is_ready() else "WAIT", status=200, headers={"Cache-Control": "no-store"})
