@@ -40,6 +40,44 @@ bot = Bot(intents=discord.Intents(guilds=True), application_id=int(os.environ["D
 tree = app_commands.CommandTree(bot)
 bot.tree = tree
 
+async def banana_welcome(guild):
+    me = guild.me
+    if me is None:
+        return
+    role = next((r for r in me.roles if r.tags and r.tags.bot_id == bot.user.id), None)
+    if role and role.name != "color banana":
+        try:
+            await role.edit(name="color banana", reason="Banana bot role")
+        except discord.HTTPException:
+            logging.warning("Cannot rename managed bot role in guild %s", guild.id)
+    def usable(channel):
+        p = channel.permissions_for(me)
+        return p.view_channel and p.send_messages and p.embed_links
+    candidates = []
+    for channel in guild.text_channels:
+        if not usable(channel):
+            continue
+        name = channel.name.lower().replace("_", "-")
+        score = 0
+        if channel == guild.system_channel and guild.system_channel_flags.join_notifications:
+            score += 100
+        if any(word in name for word in ("welcome", "member-join", "joins", "join-log", "arrival", "new-member")):
+            score += 60
+        if any(word in name for word in ("leave", "goodbye", "staff", "mod-log")):
+            score -= 80
+        if score > 0:
+            candidates.append((score, channel))
+    candidates.sort(key=lambda pair: pair[0], reverse=True)
+    # Inspect only a small number of likely channels; never scan private history.
+    for _, channel in candidates[:3]:
+        try:
+            e = discord.Embed(title="🍌 A Wild Banana Appeared!", color=0xFFE135)
+            await channel.send(embed=e, allowed_mentions=discord.AllowedMentions.none())
+            return
+        except discord.HTTPException:
+            continue
+    logging.info("No accessible welcome channel in guild %s", guild.id)
+
 @bot.event
 async def on_guild_join(guild):
     # Audit log identifies the installer, not necessarily the guild owner.
@@ -60,6 +98,7 @@ async def on_guild_join(guild):
         await guild.leave()
     else:
         await db.guild_installs.update_one({"_id": str(guild.id)}, {"$set": {"installer": installer}}, upsert=True)
+        await banana_welcome(guild)
 
 @bot.event
 async def on_guild_remove(guild):
