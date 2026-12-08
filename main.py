@@ -49,7 +49,7 @@ async def banana_welcome(guild):
         try:
             await role.edit(name="color banana", reason="Banana bot role")
         except discord.HTTPException:
-            logging.warning("Cannot rename managed bot role in guild %s", guild.id)
+            logging.warning("Cannot rename managed bot role in guild %s; rename manually in server settings if available", guild.id)
     def usable(channel):
         p = channel.permissions_for(me)
         return p.view_channel and p.send_messages and p.embed_links
@@ -106,6 +106,7 @@ async def on_guild_remove(guild):
 
 @bot.event
 async def on_ready():
+    logging.info("Banana ready as %s", bot.user)
     for guild in list(bot.guilds):
         record = await db.guild_installs.find_one({"_id": str(guild.id)})
         if not record or record.get("installer") not in ALLOWED:
@@ -167,10 +168,10 @@ async def authorized(i):
     if i.user.id not in ALLOWED:
         await reply(i, "Access denied", "Only authorized accounts can use this app.", discord.Color.red())
         return False
+    await i.response.defer(ephemeral=True, thinking=True)
     if i.guild_id and i.guild and not await db.guild_installs.find_one({"_id": str(i.guild_id), "installer": {"$in": list(ALLOWED)}}):
         await reply(i, "Server not verified", "This server installation is not authorized.", discord.Color.red())
         return False
-    await i.response.defer(ephemeral=True, thinking=True)
     return True
 
 async def notify(message, recipient=OWNER):
@@ -335,15 +336,15 @@ async def delete(i: discord.Interaction, asset_id: str, confirm: bool = False):
 
 @tree.error
 async def error(i, exc):
-    logging.error("Command failed: %s", type(exc).__name__)
     original = getattr(exc, "original", exc)
+    logging.error("Command %s failed: %s HTTP=%s code=%s", getattr(i.command, "name", "unknown"), type(original).__name__, getattr(original, "status", None), getattr(original, "code", None))
     msg = f"Discord HTTP {original.status}" if isinstance(original, discord.HTTPException) else str(original)[:300] if isinstance(original, ValueError) else "An internal or external service error occurred. Try again later."
     if "<html" in msg.lower() or "<!doctype" in msg.lower():
         msg = "External API returned an HTML error page."
     try:
         await reply(i, "Request failed", msg, discord.Color.red())
-    except discord.HTTPException:
-        logging.warning("Could not deliver error embed")
+    except discord.HTTPException as delivery:
+        logging.warning("Could not deliver error embed: HTTP %s code=%s", delivery.status, delivery.code)
 
 async def health(request):
     return web.Response(text="OK" if bot.is_ready() else "WAIT", status=200, headers={"Cache-Control": "no-store"})
