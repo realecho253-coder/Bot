@@ -36,7 +36,7 @@ class Bot(discord.Client):
             await self.http_session.close()
         await super().close()
 
-bot = Bot(intents=discord.Intents(guilds=True), application_id=int(os.environ["DISCORD_CLIENT_ID"]))
+bot = Bot(intents=discord.Intents(guilds=True), application_id=int(os.environ["DISCORD_CLIENT_ID"]), activity=discord.CustomActivity(name="Eating banana 🍌"), status=discord.Status.online)
 tree = app_commands.CommandTree(bot)
 bot.tree = tree
 
