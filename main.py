@@ -1,4 +1,4 @@
-import os, asyncio, json, io, logging
+import os, asyncio, json, io, logging, time, math
 from datetime import datetime, timezone
 import discord
 from discord import app_commands
@@ -12,7 +12,7 @@ OWNER = 1219266886143967245
 upload_lock = asyncio.Lock()
 GROUP = int(os.environ["ROBLOX_GROUP_ID"])
 KEY = os.environ["ROBLOX_API_KEY"]
-db = AsyncMongoClient(os.environ["MONGODB_URI"])[os.getenv("MONGODB_DATABASE", "roblox_asset_bot")]
+db = AsyncMongoClient(os.environ["MONGODB_URI"], serverSelectionTimeoutMS=10000, timeoutMS=15000)[os.getenv("MONGODB_DATABASE", "roblox_asset_bot")]
 assets = db.assets
 jobs = db.operations
 BASE = "https://apis.roblox.com/assets/v1/"
@@ -169,7 +169,7 @@ async def authorized(i):
         await reply(i, "Access denied", "Only authorized accounts can use this app.", discord.Color.red())
         return False
     await i.response.defer(ephemeral=True, thinking=True)
-    if i.guild_id and i.guild and not await db.guild_installs.find_one({"_id": str(i.guild_id), "installer": {"$in": list(ALLOWED)}}):
+    if i.guild_id and i.is_guild_integration() and not await db.guild_installs.find_one({"_id": str(i.guild_id), "installer": {"$in": list(ALLOWED)}}):
         await reply(i, "Server not verified", "This server installation is not authorized.", discord.Color.red())
         return False
     return True
@@ -363,6 +363,19 @@ async def main():
     try:
         delay = 900
         while True:
+            # Preserve Discord cooldown across process restarts. Fail closed if storage is unavailable.
+            try:
+                record = await db.runtime.find_one({"_id": "discord_login_cooldown"})
+                deadline = max(1796802267.723, float((record or {}).get("until", 0)))
+            except Exception as exc:
+                logging.warning("Cooldown storage unavailable (%s); login paused", type(exc).__name__)
+                await asyncio.sleep(60)
+                continue
+            remaining = math.ceil(deadline - time.time())
+            if remaining > 0:
+                logging.info("Discord cooldown active until %s UTC; waiting %s seconds", datetime.fromtimestamp(deadline, timezone.utc).isoformat(), remaining)
+                await asyncio.sleep(remaining)
+                continue
             try:
                 async with bot:
                     await bot.start(os.environ["DISCORD_TOKEN"])
@@ -379,11 +392,22 @@ async def main():
                 response = getattr(exc, "response", None)
                 if response is not None:
                     try:
-                        wait = max(wait, float(response.headers.get("Retry-After", "0")))
+                        retry_after = float(response.headers.get("Retry-After", "0"))
+                        if math.isfinite(retry_after):
+                            wait = max(wait, retry_after)
                     except (ValueError, TypeError):
                         pass
                 logging.warning("Discord startup failed (%s, HTTP %s). Waiting %.0f seconds before retry.", type(exc).__name__, status, wait)
-                await asyncio.sleep(wait)
+                if status == 429:
+                    deadline = time.time() + wait + 5
+                    while True:
+                        try:
+                            await db.runtime.update_one({"_id": "discord_login_cooldown"}, {"$max": {"until": deadline}}, upsert=True)
+                            break
+                        except Exception as storage_error:
+                            logging.warning("Cannot persist cooldown (%s); login paused", type(storage_error).__name__)
+                            await asyncio.sleep(60)
+                await asyncio.sleep(wait + 5)
                 bot.clear()
                 delay = min(delay * 2, 7200)
     finally:
