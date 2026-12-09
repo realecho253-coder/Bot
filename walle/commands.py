@@ -124,7 +124,7 @@ def setup(tree: app_commands.CommandTree, walle, *, authorized, everywhere):
             if m:
                 e.add_field(name="Mood", value=f"{m['emoji']} {m['label']}")
             v = walle.voice
-            e.add_field(name="Brain", value=f"`{v.model}`\n{v.calls_today}/{v.daily_limit} thoughts today")
+            e.add_field(name="Brain (3 tiers)", value=f"{v.tier_summary()}\n{v.calls_today}/{v.daily_limit} thoughts today", inline=False)
             if walle.presence_tracked:
                 presence = "online" if s.status == "online" else "offline"
                 tracking = f"Presence: {presence}"

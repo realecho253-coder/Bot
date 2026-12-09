@@ -16,6 +16,7 @@ from discord import app_commands
 from PIL import Image
 from pymongo import AsyncMongoClient
 
+from uploadlog import AssetArchive, UploadLog
 from walle import WallE, WallEConfig
 from walle import commands as walle_commands
 
@@ -36,6 +37,10 @@ MONTHLY_UPLOAD_BUDGET = 500_000_000
 MAX_PIXELS = 16_000_000
 POLL_INTERVAL = 300  # seconds between Roblox status checks
 INSTALL_WINDOW = 300  # seconds; how recent a bot_add audit entry must be on join
+UPLOAD_LOG_CHANNEL = int(os.getenv("UPLOAD_LOG_CHANNEL_ID") or 1580052129979306088)    # live upload progress
+ASSET_LOG_CHANNEL = int(os.getenv("ASSET_LOG_CHANNEL_ID") or 1580052133468700672)      # permanent asset record
+DEPLOY_LOG_CHANNEL = int(os.getenv("DEPLOY_LOG_CHANNEL_ID") or 1580052137667207281)      # redeployment notices
+UPLOAD_LOG_DELETE_SECONDS = float(os.getenv("UPLOAD_LOG_DELETE_SECONDS") or 30)
 FOOTER = "WALL-E • Asset Manager"
 WALLE_YELLOW = 0xF2B33D
 
@@ -89,6 +94,8 @@ class Bot(discord.Client):
 
 bot = Bot()
 tree = bot.tree
+upload_log = UploadLog(bot, db, UPLOAD_LOG_CHANNEL, UPLOAD_LOG_DELETE_SECONDS)
+asset_log = AssetArchive(bot, ASSET_LOG_CHANNEL)
 walle = WallE(bot, db, OWNER, walle_config)
 walle.register()
 
@@ -315,11 +322,11 @@ async def deployment_notice():
     e.add_field(name="Updated content", value=message[:1000], inline=False)
     e.add_field(name="Commit", value=f"[{sha[:7]}](https://github.com/{REPO}/commit/{sha})", inline=False)
     try:
-        user = await dm_user(OWNER)
-        await user.send(embed=e)
+        channel = bot.get_channel(DEPLOY_LOG_CHANNEL) or await bot.fetch_channel(DEPLOY_LOG_CHANNEL)
+        await channel.send(embed=e, allowed_mentions=discord.AllowedMentions.none())
         await db.deployments.update_one({"_id": sha}, {"$set": {"sent": True}})
-    except discord.HTTPException:
-        log.warning("Deployment DM unavailable")
+    except discord.HTTPException as exc:
+        log.warning("Could not post the redeployment notice to channel %s (HTTP %s); check the bot's permissions", DEPLOY_LOG_CHANNEL, exc.status)
 
 
 # --- Roblox ------------------------------------------------------------------
@@ -406,15 +413,22 @@ async def upload(i: discord.Interaction, attachment: discord.Attachment, access:
     else:
         form.add_field("fileContent", data, filename="upload.jpg", content_type="image/jpeg")
 
-    result = await roblox("POST", "assets", data=form)
-    operation = result.get("path")
-    if not operation or not operation.startswith("operations/"):
-        raise RuntimeError("Roblox did not return an operation ID.")
+    log_info = {"name": name, "type": kind, "access": access, "user_id": i.user.id}
+    log_id = await upload_log.start(**log_info)
+    try:
+        result = await roblox("POST", "assets", data=form)
+        operation = result.get("path")
+        if not operation or not operation.startswith("operations/"):
+            raise RuntimeError("Roblox did not return an operation ID.")
+    except Exception as exc:
+        await upload_log.update(log_id, "failed", detail=str(exc)[:300], **log_info)
+        raise
+    await upload_log.update(log_id, "processing", **log_info)
     await jobs.update_one(
         {"operation": operation},
         {"$setOnInsert": {
             "operation": operation, "name": name, "type": kind, "requested_access": access,
-            "state": "pending", "group_id": GROUP, "recipient": i.user.id,
+            "state": "pending", "group_id": GROUP, "recipient": i.user.id, "log_message_id": log_id,
         }},
         upsert=True,
     )
@@ -435,8 +449,10 @@ async def check_operations():
             result = await roblox("GET", job["operation"])
             if not result.get("done"):
                 continue
+            log_info = {"name": job["name"], "type": job["type"], "access": job["requested_access"], "user_id": job.get("recipient")}
             if result.get("error"):
                 message = f"Upload failed: {job['name']} — {str(result['error'])[:500]}"
+                await upload_log.update(job.get("log_message_id"), "failed", detail=str(result["error"])[:300], **log_info)
             else:
                 aid = str(result.get("response", {}).get("assetId", ""))
                 if not aid.isdigit():
@@ -446,7 +462,11 @@ async def check_operations():
                     "status": "Uploaded; moderation unverified", "access": "Unverified",
                     "requested_access": job["requested_access"], "recipient": job.get("recipient", OWNER),
                 }
+                archive_info = {**log_info, "asset_id": aid, "group_id": GROUP}
+                row["archive_message_id"] = await asset_log.post(**archive_info)
+                row["log_message_id"] = job.get("log_message_id")
                 await assets.update_one({"asset_id": aid}, {"$setOnInsert": row}, upsert=True)
+                await upload_log.update(job.get("log_message_id"), "moderation", asset_id=aid, **log_info)
                 message = (
                     f"Upload processed: {job['name']} — asset ID {aid}. Moderation is pending. "
                     f"Requested access: {job['requested_access']}. Set access in Creator Hub."
@@ -465,6 +485,10 @@ async def check_moderation():
             if status in ("Approved", "Rejected", "MODERATION_STATE_APPROVED", "MODERATION_STATE_REJECTED"):
                 final = "Approved" if status.lower().endswith("approved") else "Rejected"
                 await assets.update_one({"_id": row["_id"]}, {"$set": {"status": final, "notice_pending": True}})
+                info = {"name": row["name"], "type": row["type"], "access": row.get("requested_access"),
+                        "user_id": row.get("recipient"), "asset_id": row["asset_id"], "group_id": GROUP}
+                await upload_log.update(row.get("log_message_id"), final.lower(), **info)
+                await asset_log.update_status(row.get("archive_message_id"), final, **info)
         except Exception:
             log.warning("Moderation lookup failed; will retry", exc_info=True)
 
@@ -484,7 +508,7 @@ async def send_notifications():
 async def poll():
     await bot.wait_until_ready()
     while not bot.is_closed():
-        for step in (check_operations, check_moderation, send_notifications):
+        for step in (check_operations, check_moderation, send_notifications, upload_log.sweep):
             try:
                 await step()
             except Exception:
@@ -683,8 +707,9 @@ async def main():
                 await asyncio.Event().wait()
             except discord.PrivilegedIntentsRequired:
                 log.error(
-                    "Discord refused the Presence/Server Members intents. Enable them in the Developer "
-                    "Portal (Bot > Privileged Gateway Intents) or set WALLE_PRESENCE_ENABLED=false, then redeploy."
+                    "Discord refused a privileged intent. Enable Presence, Server Members and Message Content in the "
+                    "Developer Portal (Bot > Privileged Gateway Intents), then redeploy. To run without them, "
+                    "set WALLE_PRESENCE_ENABLED=false and WALLE_HOME_CHANNEL_ID=0."
                 )
                 await asyncio.Event().wait()
             except Exception as exc:

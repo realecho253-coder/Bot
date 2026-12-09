@@ -55,7 +55,7 @@ In the [Developer Portal](https://discord.com/developers/applications) → your 
 - **Presence Intent** — to see when you go online/offline
 - **Server Members Intent** — discord.py needs it to deliver presence updates
 
-Message Content Intent is **not** needed: DMs to the bot include their content. DM typing and DM messages use non-privileged intents.
+The **home channel** (`WALLE_HOME_CHANNEL_ID`) is read without pings, so also turn on **Message Content Intent**. DMs don't need it. Everywhere else WALL-E only answers `/ask`, @mentions and replies to him. Give him View Channel, Send Messages and Read Message History in the home channel.
 
 The bot only receives your presence if you **share a server with it**. Without one, set `WALLE_PRESENCE_ENABLED=false` (or leave it on); WALL-E then treats a gap of `WALLE_ACTIVITY_GAP_SECONDS` in DM activity as a new session.
 
@@ -70,7 +70,8 @@ Limitations:
 | Variable | Default | Meaning |
 | --- | --- | --- |
 | `GEMINI_API_KEY` | — | Required; WALL-E is off without it |
-| `GEMINI_MODEL` | `gemini-3.5-flash-lite` | Gemini model |
+| `GEMINI_MODEL` / `GEMINI_MODEL_2` / `GEMINI_MODEL_3` | `gemini-3.5-flash-lite` / `gemini-3.1-flash-lite` / `gemini-3.8-flash` | 3-tier fallback. If a tier is rate limited, down, or returns nothing, the next one answers (same WALL-E persona). A failed tier rests 30 s–1 h depending on the error. |
+| `WALLE_HOME_CHANNEL_ID` | `1580052122949390357` | Server channel where WALL-E reads your messages without a ping and reacts when you start typing (0 = off) |
 | `WALLE_ENABLED` | `true` | Master switch |
 | `WALLE_TYPING_ENABLED` | `true` | Typing detection |
 | `WALLE_PRESENCE_ENABLED` | `true` | Presence tracking (needs the privileged intents) |
@@ -92,6 +93,16 @@ Limitations:
 | `WALLE_MAX_REPLY_CHARS` | `400` | Hard cap on every AI reply |
 | `WALLE_HISTORY_TURNS` | `12` | Conversation turns sent as context |
 | `WALLE_PERSONALITY` / `WALLE_PERSONALITY_FILE` | — | Override the personality text |
+
+## Log channels
+
+| Channel | What it gets |
+| --- | --- |
+| `UPLOAD_LOG_CHANNEL_ID` | A live message per upload (uploading → processing → waiting for moderation → result). It's deleted `UPLOAD_LOG_DELETE_SECONDS` (default 30) after the upload finishes. |
+| `ASSET_LOG_CHANNEL_ID` | A permanent record per uploaded asset: name, asset ID, type, status, uploader and the image. The status updates when moderation finishes. |
+| `DEPLOY_LOG_CHANNEL_ID` | Redeployment notices (instead of DMs). |
+
+The bot needs **View Channel, Send Messages, Embed Links** in each of these channels.
 
 ## Deploying on Render
 
