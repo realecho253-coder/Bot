@@ -1,4 +1,4 @@
-import os, asyncio, json, io, logging, time, math
+import os, asyncio, json, io, logging, time, math, hashlib
 from datetime import datetime, timezone
 import discord
 from discord import app_commands
@@ -23,7 +23,7 @@ class Bot(discord.Client):
         self.http_session = ClientSession(timeout=ClientTimeout(total=60))
         await assets.create_index("asset_id", unique=True)
         await jobs.create_index("operation", unique=True)
-        await self.tree.sync()
+        await sync_commands_if_changed()
         self.deploy_task = asyncio.create_task(deployment_notice())
         self.worker = asyncio.create_task(poll())
     async def close(self):
@@ -39,6 +39,29 @@ class Bot(discord.Client):
 bot = Bot(intents=discord.Intents(guilds=True), application_id=int(os.environ["DISCORD_CLIENT_ID"]), activity=discord.CustomActivity(name="Eating banana 🍌"), status=discord.Status.online)
 tree = app_commands.CommandTree(bot)
 bot.tree = tree
+guild_check_done = False
+dm_users = {}
+
+async def sync_commands_if_changed():
+    # Re-uploading slash commands on every restart is rate limited by Discord.
+    # Only sync when the command definitions actually changed.
+    payload = sorted((c.to_dict(tree) for c in tree.get_commands()), key=lambda c: c["name"])
+    digest = hashlib.sha256(json.dumps(payload, sort_keys=True, default=str).encode()).hexdigest()
+    record = await db.runtime.find_one({"_id": "command_sync"})
+    if record and record.get("hash") == digest:
+        logging.info("Slash commands unchanged; skipping sync")
+        return
+    await tree.sync()
+    await db.runtime.update_one({"_id": "command_sync"}, {"$set": {"hash": digest, "synced": datetime.now(timezone.utc)}}, upsert=True)
+    logging.info("Slash commands synced")
+
+async def dm_user(user_id):
+    # Cache users so every DM doesn't cost an extra fetch_user API call.
+    user = dm_users.get(user_id) or bot.get_user(user_id)
+    if user is None:
+        user = await bot.fetch_user(user_id)
+    dm_users[user_id] = user
+    return user
 
 async def banana_welcome(guild):
     me = guild.me
@@ -106,11 +129,17 @@ async def on_guild_remove(guild):
 
 @bot.event
 async def on_ready():
+    global guild_check_done
     logging.info("Banana ready as %s", bot.user)
+    # on_ready fires again on every gateway reconnect; only audit guilds once per process.
+    if guild_check_done:
+        return
+    guild_check_done = True
     for guild in list(bot.guilds):
         record = await db.guild_installs.find_one({"_id": str(guild.id)})
         if not record or record.get("installer") not in ALLOWED:
             await on_guild_join(guild)
+            await asyncio.sleep(2)
 
 async def deployment_notice():
     await bot.wait_until_ready()
@@ -140,7 +169,7 @@ async def deployment_notice():
     e.add_field(name="Updated content", value=message[:1000], inline=False)
     e.add_field(name="Commit", value=f"[{sha[:7]}](https://github.com/realecho253-coder/Bot/commit/{sha})", inline=False)
     try:
-        user = await bot.fetch_user(OWNER)
+        user = await dm_user(OWNER)
         await user.send(embed=e)
         await db.deployments.update_one({"_id": key}, {"$set": {"sent": True}})
     except discord.HTTPException:
@@ -175,10 +204,16 @@ async def authorized(i):
     return True
 
 async def notify(message, recipient=OWNER):
+    # True = sent, False = temporary failure (retry later), None = give up (DMs closed / unknown user).
     try:
-        user = await bot.fetch_user(recipient)
+        user = await dm_user(recipient)
         await user.send(embed=panel("Asset status update", message))
         return True
+    except (discord.Forbidden, discord.NotFound):
+        # Retrying a 403/404 forever counts toward Discord's invalid-request limit,
+        # which is what triggers temporary IP bans.
+        logging.warning("Cannot DM user %s; dropping notification", recipient)
+        return None
     except discord.HTTPException:
         return False
 
@@ -268,11 +303,13 @@ async def poll():
                 except Exception:
                     logging.warning("Moderation lookup failed; will retry")
             async for row in assets.find({"notice_pending": True}).limit(10):
-                if await notify(f"{row['name']} ({row['asset_id']}): {row['status']}. Access remains unverified.", row.get("recipient", OWNER)):
+                if await notify(f"{row['name']} ({row['asset_id']}): {row['status']}. Access remains unverified.", row.get("recipient", OWNER)) is not False:
                     await assets.update_one({"_id": row["_id"]}, {"$set": {"notice_pending": False}})
+                await asyncio.sleep(1)
             async for job in jobs.find({"state": "notification"}).limit(10):
-                if await notify(job["message"], job.get("recipient", OWNER)):
+                if await notify(job["message"], job.get("recipient", OWNER)) is not False:
                     await jobs.update_one({"_id": job["_id"]}, {"$set": {"state": "done"}})
+                await asyncio.sleep(1)
         except Exception:
             logging.warning("Polling failed; will retry")
         await asyncio.sleep(300)
@@ -366,7 +403,7 @@ async def main():
             # Preserve Discord cooldown across process restarts. Fail closed if storage is unavailable.
             try:
                 record = await db.runtime.find_one({"_id": "discord_login_cooldown"})
-                deadline = max(1796802267.723, float((record or {}).get("until", 0)))
+                deadline = float((record or {}).get("until", 0))
             except Exception as exc:
                 logging.warning("Cooldown storage unavailable (%s); login paused", type(exc).__name__)
                 await asyncio.sleep(60)
