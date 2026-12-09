@@ -55,7 +55,7 @@ class WallE:
         if self.config.enabled:
             self.voice = GeminiVoice(
                 self.config.gemini_api_key, self.config.gemini_model, self.config.personality,
-                self.config.gemini_min_interval, self.config.gemini_daily_limit,
+                self.config.gemini_min_interval, self.config.gemini_daily_limit, self.config.max_reply_chars,
             )
         self.mood = MoodEngine(self) if self.config.enabled else None
         self.presence_tracked = False  # True once Discord has given us the owner's presence
@@ -355,7 +355,7 @@ class WallE:
 
         if not self.voice.available():
             return None
-        return await self.voice.generate(contents, max_tokens=700, temperature=0.9)
+        return await self.voice.generate(contents, max_tokens=300, temperature=0.9)
 
     def _busy_line(self) -> str | None:
         now = time.time()

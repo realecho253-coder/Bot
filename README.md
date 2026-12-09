@@ -89,6 +89,7 @@ Limitations:
 | `WALLE_ACTIVE_WINDOW_SECONDS` | `120` | Ignore typing this long after a message |
 | `WALLE_GEMINI_MIN_INTERVAL_SECONDS` | `4` | Minimum time between Gemini calls |
 | `WALLE_GEMINI_DAILY_LIMIT` | `200` | Max Gemini calls per UTC day |
+| `WALLE_MAX_REPLY_CHARS` | `400` | Hard cap on every AI reply |
 | `WALLE_HISTORY_TURNS` | `12` | Conversation turns sent as context |
 | `WALLE_PERSONALITY` / `WALLE_PERSONALITY_FILE` | — | Override the personality text |
 

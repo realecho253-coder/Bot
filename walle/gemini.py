@@ -10,19 +10,19 @@ from google.genai import errors, types
 
 log = logging.getLogger("walle.gemini")
 
-MAX_REPLY_CHARS = 1900  # Discord allows 2000
 
 
 class GeminiVoice:
     """Generates WALL-E lines. Returns None instead of raising when it can't."""
 
     def __init__(self, api_key: str, model: str, system_instruction: str,
-                 min_interval: float, daily_limit: int):
+                 min_interval: float, daily_limit: int, max_chars: int = 400):
         self.client = genai.Client(api_key=api_key)
         self.model = model
         self.system_instruction = system_instruction
         self.min_interval = min_interval
         self.daily_limit = daily_limit
+        self.max_chars = max_chars
         self._lock = asyncio.Lock()
         self._last_call = 0.0
         self._blocked_until = 0.0
@@ -60,7 +60,9 @@ class GeminiVoice:
                         model=self.model,
                         contents=contents,
                         config=types.GenerateContentConfig(
-                            system_instruction=self.system_instruction,
+                            system_instruction=(
+                                f"{self.system_instruction}\n\nHARD LIMIT: every reply must be under {self.max_chars} characters."
+                            ),
                             max_output_tokens=max_tokens,
                             temperature=temperature,
                         ),
@@ -77,7 +79,7 @@ class GeminiVoice:
                 self._blocked_until = time.monotonic() + 30
                 log.warning("Gemini request failed (%s)", type(exc).__name__)
                 return None
-        return clean(response.text)
+        return clean(response.text, self.max_chars)
 
     async def aclose(self):
         try:
@@ -86,13 +88,13 @@ class GeminiVoice:
             pass
 
 
-def clean(text) -> str | None:
+def clean(text, max_chars: int = 400) -> str | None:
     if not text:
         return None
     text = text.strip().strip('"').strip()
     for prefix in ("WALL-E:", "Wall-E:", "WALLE:", "WALL·E:"):
         if text.startswith(prefix):
-            text = text[len(prefix):].strip()
-    if len(text) > MAX_REPLY_CHARS:
-        text = text[:MAX_REPLY_CHARS].rsplit(" ", 1)[0] + "…"
+            text = text[len(prefix):].strip().strip('"').strip()
+    if len(text) > max_chars:
+        text = text[: max_chars - 1].rsplit(" ", 1)[0].rstrip() + "…"
     return text or None
