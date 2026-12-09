@@ -35,6 +35,7 @@ Give the bot **View Audit Log** in each server so it can verify who installed it
 | `/ask` | Ask WALL-E anything (answered in his voice by Gemini) |
 | `/mood` | Show WALL-E's current mood and why |
 | `/status` | Uptime, ping, mood, Gemini usage and feature state |
+| `/server` | Find a public Roblox server for a game (name, Place ID or link). Shows players, FPS and a join link. Roblox doesn't publish server regions, so location is always shown as unknown and the region option can't filter. |
 | `/time` | Time in any timezone (`tokyo`, `Europe/London`, `PST`, `UTC+9`) |
 
 You can also @mention him or reply to one of his messages in a server and he answers there. His **bot status** (the custom status shown under his name) shows his mood, e.g. `😴 low battery... zzz`. It changes at most every 10 minutes.
@@ -112,6 +113,7 @@ The bot needs **View Channel, Send Messages, Embed Links** in each of these chan
 
 - Slash commands are only re-uploaded when they change (a hash is stored in MongoDB).
 - If Discord returns HTTP 429 at login, the cooldown is saved in MongoDB and honored across restarts.
+- The bot never attempts a Discord login less than `LOGIN_MIN_GAP_SECONDS` (default 10 min) after the previous attempt, even across restarts and redeploys, so a burst of deploys can't become a burst of logins. A deploy may therefore take up to 10 minutes to come online.
 - DMs that fail with 403/404 are dropped instead of retried forever.
 - Render's free plan shares outbound IPs with other apps, so a Discord IP ban can come from someone else's bot. If bans keep happening, move to a paid plan or a host with a dedicated IP.
 - Batch changes into fewer pushes: every push redeploys and logs in again.
