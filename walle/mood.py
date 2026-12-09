@@ -16,14 +16,14 @@ MAX_STATUS_CHARS = 60
 
 # key: (emoji, label, fallback status if Gemini is unavailable)
 MOODS = {
-    "happy":   ("😊", "happy",   "you're back!! happy beeps"),
-    "chatty":  ("💬", "chatty",  "chatting away"),
-    "sleepy":  ("😴", "sleepy",  "low battery... zzz"),
-    "lonely":  ("🥺", "lonely",  "waiting by the DMs"),
-    "curious": ("👀", "curious", "inspecting a shiny thing"),
-    "goofy":   ("🤪", "goofy",   "wearing a hubcap as a hat"),
-    "chill":   ("🌙", "chill",   "watching the stars"),
-    "busy":    ("🧹", "busy",    "compacting digital trash"),
+    "happy":   ("😊", "happy",   "user detected. systems delighted"),
+    "chatty":  ("💬", "chatty",  "mid-conversation. processing"),
+    "sleepy":  ("😴", "sleepy",  "low power mode. zzz"),
+    "lonely":  ("🥺", "lonely",  "awaiting input. patiently"),
+    "curious": ("👀", "curious", "analysing a suspicious object"),
+    "goofy":   ("🤪", "goofy",   "recalibrating. mostly"),
+    "chill":   ("🌙", "chill",   "idle. suspiciously calm"),
+    "busy":    ("🧹", "busy",    "running operations"),
 }
 IDLE_MOODS = ("curious", "goofy", "chill", "busy")
 
@@ -87,6 +87,8 @@ class MoodEngine:
             await self.walle.bot.change_presence(status=discord.Status.online, activity=discord.CustomActivity(name=text))
         except Exception as exc:
             log.warning("Could not update status (%s)", type(exc).__name__)
+            self._last_change = now
+            s.mood_set_at = now  # back off instead of regenerating (and paying for) a new text every cycle
             return
         self._last_change = now
         s.mood, s.mood_text, s.mood_reason, s.mood_set_at = mood, text, reason, now
@@ -115,6 +117,7 @@ class MoodEngine:
         await self.walle.bot.wait_until_ready()
         first = True
         while True:
+            self._wake.clear()  # clear first, so a nudge that arrives during refresh() isn't lost
             try:
                 await self.refresh(force=first)
                 first = False
@@ -122,7 +125,6 @@ class MoodEngine:
                 raise
             except Exception:
                 log.exception("Mood update failed")
-            self._wake.clear()
             try:
                 await asyncio.wait_for(self._wake.wait(), timeout=CHECK_EVERY)
                 await asyncio.sleep(5)  # let the conversation settle first

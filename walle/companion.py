@@ -21,6 +21,7 @@ import discord
 from google.genai import types
 
 from .config import WallEConfig
+from . import lines
 from .gemini import GeminiVoice
 from .mood import MoodEngine
 from .state import StateStore
@@ -30,6 +31,7 @@ log = logging.getLogger("walle")
 TYPING_BURST_GAP = 20       # typing events closer than this belong to the same burst
 ACTIVITY_SAVE_EVERY = 60    # throttle MongoDB writes from typing events
 BUSY_NOTICE_COOLDOWN = 600  # don't repeat the "brain overheating" notice
+GREETING_TTL = 6 * 3600     # a pending welcome-back expires if nobody triggers it
 
 
 def human_duration(seconds: float) -> str:
@@ -67,6 +69,8 @@ class WallE:
         self._last_activity_save = 0.0
         self._last_busy_notice = 0.0
         self._loaded = False
+        self._fold_greeting = False  # a greeting was folded into a reply; mark it done once sent
+        self.context_provider = None  # async () -> str with live bot data (set by main.py)
 
     # --- setup -----------------------------------------------------------------
 
@@ -192,6 +196,24 @@ class WallE:
             s.status, s.offline_since = "online", None
             await self.store.save()
 
+    def _owner_active(self, s):
+        """The owner is clearly here (typing/messaging). If presence says offline they're invisible,
+        so don't later treat their return to visible as a new session."""
+        if s.status == "offline":
+            s.status, s.offline_since = "online", None
+
+    def _expire_greeting(self, s, now: float):
+        if s.greeting_pending and s.session_started_at and now - s.session_started_at > GREETING_TTL:
+            s.greeting_pending = False
+
+    def _cancel_typing(self) -> str | None:
+        """Called the moment the owner sends a message: stamp it and stop any typing reaction in flight."""
+        self.store.state.last_user_message_at = time.time()
+        if self._typing_task and not self._typing_task.done():
+            self._typing_task.cancel()
+            return self._typing_kind
+        return None
+
     def _start_session(self, away: float, now: float):
         s = self.store.state
         s.session += 1
@@ -227,6 +249,8 @@ class WallE:
         async with self._lock:
             s = self.store.state
             self._fallback_session_check(now)
+            self._owner_active(s)
+            self._expire_greeting(s, now)
             previous_activity = s.last_user_activity_at
             s.last_user_activity_at = now
             kind = self._typing_situation(now, previous_activity, new_burst)
@@ -235,16 +259,13 @@ class WallE:
                     self._last_activity_save = now
                     await self.store.save()
                 return
-            if kind in ("return", "long_silence"):
-                s.greeting_pending = False
-                s.last_greeting_at = now
             s.last_typing_reply_at = now
             await self.store.save()
             idle = now - max(previous_activity, s.last_bot_message_at) if previous_activity else 0
             prompt = self._typing_prompt(kind, idle)
 
         self._typing_kind = kind
-        self._typing_task = asyncio.create_task(self._send_typing_reaction(prompt, now, channel_id))
+        self._typing_task = asyncio.create_task(self._send_typing_reaction(prompt, now, channel_id, kind))
 
     def _typing_situation(self, now: float, previous_activity: float, new_burst: bool) -> str | None:
         s, c = self.store.state, self.config
@@ -283,13 +304,19 @@ class WallE:
             )
         return self._wrap(situation + " You can't see what they're typing; don't guess.")
 
-    async def _send_typing_reaction(self, prompt: str, started: float, channel_id: int | None = None):
+    async def _send_typing_reaction(self, prompt: str, started: float, channel_id: int | None = None, kind: str = "typing"):
         try:
             line = await self.voice.generate(prompt, max_tokens=60)
             # If they sent their message while we were thinking, the reply handles it instead.
             if not line or self.store.state.last_user_message_at > started:
                 return
-            await self._send(line, channel_id=channel_id)
+            if await self._send(line, channel_id=channel_id) and kind in ("return", "long_silence"):
+                # Only now is the greeting "used up"; a failed generation/send is retried next time.
+                async with self._lock:
+                    s = self.store.state
+                    s.greeting_pending = False
+                    s.last_greeting_at = time.time()
+                    await self.store.save()
         except asyncio.CancelledError:
             pass
         except Exception:
@@ -322,6 +349,7 @@ class WallE:
         if not text:
             # A server reply without a ping has no content unless the Message Content intent is on.
             return
+        cancelled = self._cancel_typing()  # before any await, so a late typing reaction can't slip out
         in_dm = message.guild is None
         plain = in_dm or self.is_home(message.channel.id)  # no threaded reply needed in a 1:1 space
         if in_dm:
@@ -331,7 +359,7 @@ class WallE:
         else:
             where = f"in the #{getattr(message.channel, 'name', 'server')} channel of a server"
         async with message.channel.typing():
-            line = await self.converse(text, where=where)
+            line = await self.converse(text, where=where, cancelled_kind=cancelled)
         if line is None:
             line = self._busy_line()
             if line is None:
@@ -340,34 +368,37 @@ class WallE:
             return
         await self._deliver(line, message.channel, reference=None if plain else message)
 
-    async def converse(self, text: str, where: str = "in your DMs") -> str | None:
-        """Generate WALL-E's answer to the owner. The caller delivers it and calls record()."""
+    async def converse(self, text: str, where: str = "in your DMs", cancelled_kind: str | None = "auto") -> str | None:
+        """Generate the answer to the owner. The caller delivers it and calls record()."""
         now = time.time()
-        # A typing reaction still being generated would now arrive after their message.
-        cancelled_kind = None
-        if self._typing_task and not self._typing_task.done():
-            self._typing_task.cancel()
-            cancelled_kind = self._typing_kind
+        if cancelled_kind == "auto":  # direct callers such as /ask
+            cancelled_kind = self._cancel_typing()
+        facts = await self._facts()
 
         async with self._lock:
             s = self.store.state
             self._fallback_session_check(now)
+            self._owner_active(s)
+            self._expire_greeting(s, now)
             notes = [f"They're talking to you {where}."]
-            if s.greeting_pending or cancelled_kind == "return":
+            greeting_ok = now - s.last_greeting_at >= self.config.greeting_cooldown
+            self._fold_greeting = False
+            if (s.greeting_pending and greeting_ok) or cancelled_kind == "return":
                 notes.append(f"They just came back after about {human_duration(s.away_seconds)} away; "
                              "a quick, natural welcome-back fits before you answer.")
-                s.greeting_pending = False
-                s.last_greeting_at = now
+                self._fold_greeting = True  # marked as greeted once the reply is actually sent
+            elif s.greeting_pending:
+                s.greeting_pending = False  # greeted recently; one greeting per session is plenty
             elif cancelled_kind == "long_silence" or (
                 s.last_user_activity_at and now - max(s.last_user_activity_at, s.last_bot_message_at) >= self.config.idle_after
             ):
                 idle = now - max(s.last_user_activity_at, s.last_bot_message_at)
                 notes.append(f"This is the first message in about {human_duration(idle)}.")
-                s.last_greeting_at = now
+                self._fold_greeting = True
             s.last_user_message_at = s.last_user_activity_at = now
             s.history = (s.history + [{"role": "user", "text": text[:1500]}])[-self.config.history_turns * 2:]
             await self.store.save()
-            contents = self._conversation(notes)
+            contents = self._conversation(notes, facts)
 
         if not self.voice.available():
             return None
@@ -378,9 +409,40 @@ class WallE:
         if now - self._last_busy_notice < BUSY_NOTICE_COOLDOWN:
             return None
         self._last_busy_notice = now
-        return "*bzzt* my brain's overheating... give me a few minutes."
+        return lines.BUSY
 
-    def _conversation(self, notes: list[str]) -> list[types.Content]:
+    async def _facts(self) -> str | None:
+        """Live numbers from the bot's database (uploads, moderation queue, ...), if main.py provided them."""
+        if not self.context_provider:
+            return None
+        try:
+            return await asyncio.wait_for(self.context_provider(), timeout=5)
+        except Exception as exc:
+            log.warning("Could not gather live bot data (%s)", type(exc).__name__)
+            return None
+
+    async def flavor(self, outcome: str, what: str, detail: str = "") -> str:
+        """One short in-character line reacting to a command result. Never raises. Falls back to
+        canned lines (also used when Gemini is disabled), so command replies are always on theme."""
+        line = None
+        if self.enabled and self.voice and self.voice.available():
+            situation = (
+                f"The owner ran the command {what} and it {'succeeded' if outcome == 'success' else 'FAILED'}."
+                + (f" Details: {detail[:200]}." if detail else "")
+                + " React with ONE short in-character line (under 140 characters). The details are shown to them "
+                "separately, so don't restate them. Different wording and angle each time."
+            )
+            try:
+                line = await asyncio.wait_for(self.voice.generate(self._wrap(situation), max_tokens=256, temperature=1.1), timeout=8)
+            except Exception:
+                line = None
+        if line:
+            self.store.state.remember_line(line)
+        else:
+            line = random.choice(lines.SUCCESS if outcome == "success" else lines.FAILURE)
+        return line[:200]
+
+    def _conversation(self, notes: list[str], facts: str | None = None) -> list[types.Content]:
         """Recent history as Gemini turns, with situational notes on the latest message."""
         turns: list[types.Content] = []
         history = self.store.state.history
@@ -388,7 +450,7 @@ class WallE:
             role = "model" if item["role"] == "model" else "user"
             text = item["text"]
             if i == len(history) - 1 and role == "user":
-                text = self._wrap(" ".join(notes), message=text)
+                text = self._wrap(" ".join(notes), message=text, facts=facts)
             if not turns and role == "model":       # history must start with the user
                 turns.append(types.Content(role="user", parts=[types.Part(text="[earlier in the chat]")]))
             if turns and turns[-1].role == role:  # Gemini expects alternating turns
@@ -399,7 +461,7 @@ class WallE:
 
     # --- helpers ---------------------------------------------------------------
 
-    def _wrap(self, situation: str, message: str | None = None) -> str:
+    def _wrap(self, situation: str, message: str | None = None, facts: str | None = None) -> str:
         """Add time-of-day and anti-repetition context to a prompt."""
         try:
             local = datetime.now(ZoneInfo(self.config.timezone))
@@ -414,6 +476,12 @@ class WallE:
         recent = self.store.state.recent_lines
         if recent:
             parts.append("[Lines you said recently; don't reuse their wording: " + " | ".join(recent) + "]")
+        if facts:
+            parts.append(
+                "[Live bot data: real figures straight from the bot's database. Use them when the question is about "
+                "uploads, assets, moderation or the bot itself. Never invent numbers; if something isn't listed here, say you don't have it.\n"
+                + facts + "]"
+            )
         if message is not None:
             parts.append("Their message:\n" + message)
         return "\n".join(parts)
@@ -429,9 +497,7 @@ class WallE:
         """Send a line to the owner's DM, or to the given channel."""
         if channel_id:
             target = await self._home_channel(channel_id)
-            if target is not None:
-                await self._deliver(line, target, remember=remember)
-            return
+            return await self._deliver(line, target, remember=remember) if target is not None else False
         channel = self._dm
         if channel is None:
             try:
@@ -439,10 +505,10 @@ class WallE:
                 channel = self._dm = user.dm_channel or await user.create_dm()
             except discord.HTTPException:
                 log.warning("WALL-E could not open the owner's DM channel")
-                return
-        await self._deliver(line, channel, remember=remember)
+                return False
+        return await self._deliver(line, channel, remember=remember)
 
-    async def _deliver(self, line: str, channel, reference: discord.Message | None = None, remember: bool = True):
+    async def _deliver(self, line: str, channel, reference: discord.Message | None = None, remember: bool = True) -> bool:
         try:
             if reference is not None:
                 await reference.reply(line, mention_author=False, allowed_mentions=discord.AllowedMentions.none())
@@ -450,9 +516,10 @@ class WallE:
                 await channel.send(line, allowed_mentions=discord.AllowedMentions.none())
         except discord.HTTPException as exc:
             log.warning("WALL-E could not send a message (HTTP %s)", exc.status)
-            return
+            return False
         if remember:
             await self.record(line)
+        return True
 
     async def record(self, line: str):
         """Remember a line WALL-E said (history, anti-repetition, timing)."""
@@ -461,6 +528,10 @@ class WallE:
             s.last_bot_message_at = time.time()
             s.remember_line(line)
             s.history = (s.history + [{"role": "model", "text": line}])[-self.config.history_turns * 2:]
+            if self._fold_greeting:  # the welcome-back/long-silence note went out inside this reply
+                self._fold_greeting = False
+                s.greeting_pending = False
+                s.last_greeting_at = s.last_bot_message_at
             await self.store.save()
         if self.mood:
             self.mood.nudge()

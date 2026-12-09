@@ -87,6 +87,8 @@ class GeminiVoice:
         return clean(response.text, self.max_chars)
 
     async def generate(self, contents, *, max_tokens: int = 120, temperature: float = 1.0):
+        # Thinking models spend output tokens on reasoning; too small a cap leaves an empty answer.
+        max_tokens = max(max_tokens, 256)
         async with self._lock:
             if not self.available():
                 log.info("Gemini skipped: every tier is cooling down or the daily limit is reached")

@@ -9,6 +9,7 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError, available_timezones
 import discord
 from discord import app_commands
 
+from . import lines
 from .companion import human_duration
 
 WALLE_YELLOW = 0xF2B33D
@@ -44,7 +45,7 @@ def resolve_timezone(text: str):
     match = OFFSET.match(key)
     if match:
         sign, hours, minutes = match.group(1), int(match.group(2)), int(match.group(3) or 0)
-        if hours > 14 or minutes >= 60:
+        if minutes >= 60 or hours > (12 if sign == "-" else 14):
             raise ValueError("Offsets go from UTC-12 to UTC+14.")
         delta = timedelta(hours=hours, minutes=minutes) * (-1 if sign == "-" else 1)
         label = f"UTC{sign}{hours}" + (f":{minutes:02d}" if minutes else "")
@@ -85,7 +86,7 @@ def setup(tree: app_commands.CommandTree, walle, *, authorized, everywhere):
         await i.response.defer(ephemeral=private, thinking=True)
         line = await walle.converse(question, where="through the /ask command")
         if line is None:
-            await i.followup.send("*bzzt* my brain's overheating... try me again in a few minutes.", ephemeral=private)
+            await i.followup.send(lines.BUSY, ephemeral=private)
             return
         await i.followup.send(line, ephemeral=private, allowed_mentions=discord.AllowedMentions.none())
         await walle.record(line)

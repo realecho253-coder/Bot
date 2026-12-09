@@ -22,6 +22,15 @@ def _num(name: str, default: float) -> float:
         return default
 
 
+def _int(name: str, default: int) -> int:
+    """Parse an integer without going through float (Discord IDs exceed 2**53)."""
+    value = os.getenv(name)
+    try:
+        return int(value.strip()) if value and value.strip() else default
+    except ValueError:
+        return default
+
+
 def _personality() -> str:
     text = os.getenv("WALLE_PERSONALITY", "").strip()
     if text:
@@ -80,9 +89,9 @@ class WallEConfig:
             active_window=_num("WALLE_ACTIVE_WINDOW_SECONDS", 120),
             gemini_min_interval=_num("WALLE_GEMINI_MIN_INTERVAL_SECONDS", 4),
             gemini_daily_limit=int(_num("WALLE_GEMINI_DAILY_LIMIT", 200)),
-            history_turns=int(_num("WALLE_HISTORY_TURNS", 12)),
+            history_turns=max(1, _int("WALLE_HISTORY_TURNS", 12)),
             timezone=os.getenv("WALLE_TIMEZONE", "").strip() or "UTC",
-            home_channel_id=int(_num("WALLE_HOME_CHANNEL_ID", 1580052122949390357)),
+            home_channel_id=_int("WALLE_HOME_CHANNEL_ID", 1580052122949390357),
             chat_in_servers=_bool("WALLE_CHAT_IN_SERVERS", True),
             message_content=_bool("WALLE_MESSAGE_CONTENT", False),
             max_reply_chars=min(max(int(_num("WALLE_MAX_REPLY_CHARS", 400)), 50), 1900),
