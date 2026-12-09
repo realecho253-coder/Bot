@@ -54,7 +54,7 @@ class WallE:
         self.voice = None
         if self.config.enabled:
             self.voice = GeminiVoice(
-                self.config.gemini_api_key, self.config.gemini_model, self.config.personality,
+                self.config.gemini_api_key, list(self.config.gemini_models), self.config.personality,
                 self.config.gemini_min_interval, self.config.gemini_daily_limit, self.config.max_reply_chars,
             )
         self.mood = MoodEngine(self) if self.config.enabled else None
@@ -81,10 +81,12 @@ class WallE:
             return base
         base.dm_messages = True
         base.dm_typing = True
-        if config.chat_in_servers:
-            base.guild_messages = True  # mentions/replies in servers
-        if config.message_content:
-            base.message_content = True  # privileged; lets replies without a ping be read
+        if config.chat_in_servers or config.home_channel_id:
+            base.guild_messages = True  # mentions/replies, and the home channel
+        if config.home_channel_id:
+            base.guild_typing = True  # typing in the home channel
+        if config.message_content or config.home_channel_id:
+            base.message_content = True  # privileged; the home channel is read without pings
         if config.presence_enabled:
             base.presences = True  # privileged
             base.members = True    # privileged; discord.py needs it for presence updates
@@ -98,8 +100,12 @@ class WallE:
 
         @bot.event
         async def on_raw_typing(payload: discord.RawTypingEvent):
-            if payload.guild_id is None and payload.user_id == self.owner_id:
+            if payload.user_id != self.owner_id:
+                return
+            if payload.guild_id is None:
                 await self._safely(self.on_owner_typing())
+            elif self.is_home(payload.channel_id):
+                await self._safely(self.on_owner_typing(payload.channel_id))
 
         @bot.event
         async def on_presence_update(before: discord.Member, after: discord.Member):
@@ -110,7 +116,7 @@ class WallE:
         async def on_message(message: discord.Message):
             if message.author.bot or message.author.id != self.owner_id:
                 return  # only the owner can talk to WALL-E
-            if message.guild is None or self._is_addressed_in_server(message):
+            if message.guild is None or self.is_home(message.channel.id) or self._is_addressed_in_server(message):
                 await self._safely(self.on_owner_message(message))
 
     async def start(self):
@@ -207,7 +213,11 @@ class WallE:
 
     # --- typing ----------------------------------------------------------------
 
-    async def on_owner_typing(self):
+    def is_home(self, channel_id: int) -> bool:
+        return bool(self.config.home_channel_id) and channel_id == self.config.home_channel_id
+
+    async def on_owner_typing(self, channel_id: int | None = None):
+        """Owner started typing in the DM (channel_id None) or in the home channel."""
         now = time.time()
         new_burst = now - self._last_typing_event > TYPING_BURST_GAP
         self._last_typing_event = now
@@ -234,7 +244,7 @@ class WallE:
             prompt = self._typing_prompt(kind, idle)
 
         self._typing_kind = kind
-        self._typing_task = asyncio.create_task(self._send_typing_reaction(prompt, now))
+        self._typing_task = asyncio.create_task(self._send_typing_reaction(prompt, now, channel_id))
 
     def _typing_situation(self, now: float, previous_activity: float, new_burst: bool) -> str | None:
         s, c = self.store.state, self.config
@@ -268,18 +278,18 @@ class WallE:
             )
         else:
             situation = (
-                "Your owner just started typing in your DM. React briefly, like you perked up "
+                "Your owner just started typing in the chat. React briefly, like you perked up "
                 "because you noticed. One short sentence, under 10 words."
             )
         return self._wrap(situation + " You can't see what they're typing; don't guess.")
 
-    async def _send_typing_reaction(self, prompt: str, started: float):
+    async def _send_typing_reaction(self, prompt: str, started: float, channel_id: int | None = None):
         try:
             line = await self.voice.generate(prompt, max_tokens=60)
             # If they sent their message while we were thinking, the reply handles it instead.
             if not line or self.store.state.last_user_message_at > started:
                 return
-            await self._send(line)
+            await self._send(line, channel_id=channel_id)
         except asyncio.CancelledError:
             pass
         except Exception:
@@ -313,16 +323,22 @@ class WallE:
             # A server reply without a ping has no content unless the Message Content intent is on.
             return
         in_dm = message.guild is None
-        where = "in your DMs" if in_dm else f"in the #{getattr(message.channel, 'name', 'server')} channel of a server"
+        plain = in_dm or self.is_home(message.channel.id)  # no threaded reply needed in a 1:1 space
+        if in_dm:
+            where = "in your DMs"
+        elif self.is_home(message.channel.id):
+            where = "in your private chat channel in the server"
+        else:
+            where = f"in the #{getattr(message.channel, 'name', 'server')} channel of a server"
         async with message.channel.typing():
             line = await self.converse(text, where=where)
         if line is None:
             line = self._busy_line()
             if line is None:
                 return
-            await self._deliver(line, message.channel, reference=None if in_dm else message, remember=False)
+            await self._deliver(line, message.channel, reference=None if plain else message, remember=False)
             return
-        await self._deliver(line, message.channel, reference=None if in_dm else message)
+        await self._deliver(line, message.channel, reference=None if plain else message)
 
     async def converse(self, text: str, where: str = "in your DMs") -> str | None:
         """Generate WALL-E's answer to the owner. The caller delivers it and calls record()."""
@@ -402,8 +418,20 @@ class WallE:
             parts.append("Their message:\n" + message)
         return "\n".join(parts)
 
-    async def _send(self, line: str, remember: bool = True):
-        """Send a line to the owner's DM."""
+    async def _home_channel(self, channel_id: int):
+        try:
+            return self.bot.get_channel(channel_id) or await self.bot.fetch_channel(channel_id)
+        except discord.HTTPException:
+            log.warning("WALL-E cannot access channel %s", channel_id)
+            return None
+
+    async def _send(self, line: str, remember: bool = True, channel_id: int | None = None):
+        """Send a line to the owner's DM, or to the given channel."""
+        if channel_id:
+            target = await self._home_channel(channel_id)
+            if target is not None:
+                await self._deliver(line, target, remember=remember)
+            return
         channel = self._dm
         if channel is None:
             try:

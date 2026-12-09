@@ -36,7 +36,7 @@ class WallEConfig:
     typing_enabled: bool
     presence_enabled: bool
     gemini_api_key: str
-    gemini_model: str
+    gemini_models: tuple[str, ...]  # 3-tier fallback, best first
     personality: str
     min_absence: float          # seconds offline before a return counts as a new session
     typing_cooldown: float      # seconds between typing reactions
@@ -49,6 +49,7 @@ class WallEConfig:
     gemini_daily_limit: int     # hard cap on Gemini calls per UTC day
     history_turns: int          # conversation turns remembered for replies
     timezone: str               # owner's timezone, for time-of-day context
+    home_channel_id: int        # server channel where WALL-E reads the owner's messages without a ping (0 = off)
     chat_in_servers: bool       # answer the owner's @mentions / replies in servers
     message_content: bool       # privileged intent; read server replies sent without a ping
     max_reply_chars: int        # hard cap on any AI reply
@@ -64,7 +65,11 @@ class WallEConfig:
             typing_enabled=_bool("WALLE_TYPING_ENABLED", True),
             presence_enabled=_bool("WALLE_PRESENCE_ENABLED", True),
             gemini_api_key=key,
-            gemini_model=os.getenv("GEMINI_MODEL", "").strip() or "gemini-3.5-flash-lite",
+            gemini_models=(
+                os.getenv("GEMINI_MODEL", "").strip() or "gemini-3.5-flash-lite",
+                os.getenv("GEMINI_MODEL_2", "").strip() or "gemini-3.1-flash-lite",
+                os.getenv("GEMINI_MODEL_3", "").strip() or "gemini-3.8-flash",
+            ),
             personality=_personality(),
             min_absence=_num("WALLE_MIN_ABSENCE_SECONDS", 180),
             typing_cooldown=_num("WALLE_TYPING_COOLDOWN_SECONDS", 900),
@@ -77,6 +82,7 @@ class WallEConfig:
             gemini_daily_limit=int(_num("WALLE_GEMINI_DAILY_LIMIT", 200)),
             history_turns=int(_num("WALLE_HISTORY_TURNS", 12)),
             timezone=os.getenv("WALLE_TIMEZONE", "").strip() or "UTC",
+            home_channel_id=int(_num("WALLE_HOME_CHANNEL_ID", 1580052122949390357)),
             chat_in_servers=_bool("WALLE_CHAT_IN_SERVERS", True),
             message_content=_bool("WALLE_MESSAGE_CONTENT", False),
             max_reply_chars=min(max(int(_num("WALLE_MAX_REPLY_CHARS", 400)), 50), 1900),
