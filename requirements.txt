@@ -2,3 +2,4 @@ discord.py>=2.5,<3
 aiohttp>=3.10,<4
 pymongo[srv]>=4.13,<5
 Pillow>=11,<13
+google-genai>=3,<4

@@ -1,4 +1,4 @@
-"""Banana: a private Discord bot that uploads images and decals to a Roblox group."""
+"""WALL-E: a private Discord companion bot that also uploads images and decals to a Roblox group."""
 
 import asyncio
 import hashlib
@@ -16,8 +16,11 @@ from discord import app_commands
 from PIL import Image
 from pymongo import AsyncMongoClient
 
+from walle import WallE, WallEConfig
+from walle import commands as walle_commands
+
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
-log = logging.getLogger("banana")
+log = logging.getLogger("walle.bot")
 
 # --- Configuration -----------------------------------------------------------
 
@@ -33,8 +36,8 @@ MONTHLY_UPLOAD_BUDGET = 500_000_000
 MAX_PIXELS = 16_000_000
 POLL_INTERVAL = 300  # seconds between Roblox status checks
 INSTALL_WINDOW = 300  # seconds; how recent a bot_add audit entry must be on join
-FOOTER = "Roblox Asset Manager"
-BANANA_YELLOW = 0xFFE135
+FOOTER = "WALL-E • Asset Manager"
+WALLE_YELLOW = 0xF2B33D
 
 Image.MAX_IMAGE_PIXELS = MAX_PIXELS
 
@@ -47,6 +50,7 @@ jobs = db.operations
 upload_lock = asyncio.Lock()
 dm_users: dict[int, discord.abc.User] = {}
 guild_check_done = False
+walle_config = WallEConfig.from_env()
 
 
 # --- Client ------------------------------------------------------------------
@@ -54,9 +58,10 @@ guild_check_done = False
 class Bot(discord.Client):
     def __init__(self):
         super().__init__(
-            intents=discord.Intents(guilds=True),
+            intents=WallE.intents(walle_config, discord.Intents(guilds=True)),
+            chunk_guilds_at_startup=False,  # WALL-E fetches only the owner's member record
             application_id=int(os.environ["DISCORD_CLIENT_ID"]),
-            activity=discord.CustomActivity(name="Eating banana 🍌"),
+            activity=discord.CustomActivity(name="🤖 booting up..."),  # replaced by the mood status
             status=discord.Status.online,
         )
         self.tree = app_commands.CommandTree(self)
@@ -66,6 +71,7 @@ class Bot(discord.Client):
         await assets.create_index("asset_id", unique=True)
         await jobs.create_index("operation", unique=True)
         await sync_commands_if_changed()
+        await walle.start()
         self.deploy_task = asyncio.create_task(deployment_notice())
         self.worker = asyncio.create_task(poll())
 
@@ -77,11 +83,14 @@ class Bot(discord.Client):
                 await asyncio.gather(task, return_exceptions=True)
         if hasattr(self, "http_session"):
             await self.http_session.close()
+        await walle.close()
         await super().close()
 
 
 bot = Bot()
 tree = bot.tree
+walle = WallE(bot, db, OWNER, walle_config)
+walle.register()
 
 
 async def sync_commands_if_changed():
@@ -201,14 +210,14 @@ async def verify_guild(guild: discord.Guild, max_age=None, attempts=1):
     return False
 
 
-async def banana_welcome(guild: discord.Guild):
+async def walle_welcome(guild: discord.Guild):
     me = guild.me
     if me is None:
         return
     role = next((r for r in me.roles if r.tags and r.tags.bot_id == bot.user.id), None)
-    if role and role.name != "color banana":
+    if role and role.name != "WALL-E":
         try:
-            await role.edit(name="color banana", reason="Banana bot role")
+            await role.edit(name="WALL-E", reason="WALL-E bot role")
         except discord.HTTPException:
             log.warning("Cannot rename managed bot role in guild %s", guild.id)
 
@@ -231,7 +240,7 @@ async def banana_welcome(guild: discord.Guild):
 
     for _, channel in candidates[:3]:
         try:
-            e = discord.Embed(title="🍌 A Wild Banana Appeared!", color=BANANA_YELLOW)
+            e = discord.Embed(title="🤖 WALL-E has rolled in!", description="*whirr* ...hi! I'll be over here sorting my treasures.", color=WALLE_YELLOW)
             await channel.send(embed=e, allowed_mentions=discord.AllowedMentions.none())
             return
         except discord.HTTPException:
@@ -242,7 +251,7 @@ async def banana_welcome(guild: discord.Guild):
 @bot.event
 async def on_guild_join(guild):
     if await verify_guild(guild, max_age=INSTALL_WINDOW, attempts=3):
-        await banana_welcome(guild)
+        await walle_welcome(guild)
 
 
 @bot.event
@@ -253,7 +262,11 @@ async def on_guild_remove(guild):
 @bot.event
 async def on_ready():
     global guild_check_done
-    log.info("Banana ready as %s", bot.user)
+    log.info("WALL-E ready as %s", bot.user)
+    try:
+        await walle.on_ready()
+    except Exception:
+        log.exception("WALL-E startup failed")
     # on_ready fires again on every gateway reconnect; only audit guilds once per process.
     if guild_check_done:
         return
@@ -565,6 +578,9 @@ async def delete(i: discord.Interaction, asset_id: str):
     )
 
 
+walle_commands.setup(tree, walle, authorized=authorized, everywhere=everywhere)
+
+
 @tree.error
 async def on_command_error(i: discord.Interaction, exc):
     original = getattr(exc, "original", exc)
@@ -664,6 +680,12 @@ async def main():
                 return
             except discord.LoginFailure:
                 log.error("Discord token rejected. Fix DISCORD_TOKEN and redeploy. Not retrying.")
+                await asyncio.Event().wait()
+            except discord.PrivilegedIntentsRequired:
+                log.error(
+                    "Discord refused the Presence/Server Members intents. Enable them in the Developer "
+                    "Portal (Bot > Privileged Gateway Intents) or set WALLE_PRESENCE_ENABLED=false, then redeploy."
+                )
                 await asyncio.Event().wait()
             except Exception as exc:
                 status = getattr(exc, "status", None)
