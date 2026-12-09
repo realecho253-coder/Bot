@@ -35,6 +35,7 @@ Give the bot **View Audit Log** in each server so it can verify who installed it
 | `/ask` | Ask WALL-E anything (answered in his voice by Gemini) |
 | `/mood` | Show WALL-E's current mood and why |
 | `/status` | Uptime, ping, mood, Gemini usage and feature state |
+| `/server` | Find a public Roblox server for a game (name, Place ID or link). Shows players, FPS and a join link. Roblox doesn't publish server regions, so location is always shown as unknown and the region option can't filter. |
 | `/time` | Time in any timezone (`tokyo`, `Europe/London`, `PST`, `UTC+9`) |
 
 You can also @mention him or reply to one of his messages in a server and he answers there. His **bot status** (the custom status shown under his name) shows his mood, e.g. `😴 low battery... zzz`. It changes at most every 10 minutes.

@@ -16,6 +16,7 @@ from discord import app_commands
 from PIL import Image
 from pymongo import AsyncMongoClient
 
+import servers as server_commands
 from uploadlog import AssetArchive, UploadLog
 from walle import WallE, WallEConfig
 from walle import commands as walle_commands
@@ -603,6 +604,7 @@ async def delete(i: discord.Interaction, asset_id: str):
 
 
 walle_commands.setup(tree, walle, authorized=authorized, everywhere=everywhere)
+server_commands.setup(tree, authorized=authorized, everywhere=everywhere)
 
 
 @tree.error
