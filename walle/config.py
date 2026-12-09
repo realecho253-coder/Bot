@@ -51,6 +51,7 @@ class WallEConfig:
     timezone: str               # owner's timezone, for time-of-day context
     chat_in_servers: bool       # answer the owner's @mentions / replies in servers
     message_content: bool       # privileged intent; read server replies sent without a ping
+    max_reply_chars: int        # hard cap on any AI reply
     mood_status: bool           # show WALL-E's mood as the bot's custom status
     mood_refresh: float         # regenerate the status text at least this often (seconds)
     mood_min_change: float      # never change the status more often than this (seconds)
@@ -78,6 +79,7 @@ class WallEConfig:
             timezone=os.getenv("WALLE_TIMEZONE", "").strip() or "UTC",
             chat_in_servers=_bool("WALLE_CHAT_IN_SERVERS", True),
             message_content=_bool("WALLE_MESSAGE_CONTENT", False),
+            max_reply_chars=min(max(int(_num("WALLE_MAX_REPLY_CHARS", 400)), 50), 1900),
             mood_status=_bool("WALLE_MOOD_STATUS", True),
             mood_refresh=_num("WALLE_MOOD_REFRESH_SECONDS", 7200),
             mood_min_change=_num("WALLE_MOOD_MIN_CHANGE_SECONDS", 600),
