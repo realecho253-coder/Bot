@@ -2,6 +2,7 @@
 
 import asyncio
 import logging
+import re
 import time
 from datetime import datetime, timezone
 
@@ -133,10 +134,26 @@ class GeminiVoice:
             pass
 
 
+# Robot noises / sound effects are never wanted: strip *asterisk actions* and onomatopoeia.
+_ASTERISKS = re.compile(r"\*[^*\n]{0,60}\*")
+_NOISES = re.compile(
+    r"\b(?:beep+|boop+|bzz+t?|bzt+|whirr+|whir+|bleep+|blip+|bloop+|zzz+t|zap+|clank+|clunk+|"
+    r"vroom+|ding+|buzz+|click-?clack|brrr+|pew+|kzzt+)\b[!.,…]*",
+    re.IGNORECASE,
+)
+
+
+def strip_noises(text: str) -> str:
+    text = _ASTERISKS.sub(" ", text)
+    text = _NOISES.sub(" ", text)
+    text = re.sub(r"[ \t]{2,}", " ", text)
+    return re.sub(r"\s+([,.!?…])", r"\1", text).strip(" ,-—")
+
+
 def clean(text, max_chars: int = 400) -> str | None:
     if not text:
         return None
-    text = text.strip().strip('"').strip()
+    text = strip_noises(text.strip()).strip('"').strip()
     for prefix in ("UNIT-7:", "Unit-7:", "UNIT7:", "WALL-E:", "Wall-E:", "WALLE:"):
         if text.startswith(prefix):
             text = text[len(prefix):].strip().strip('"').strip()

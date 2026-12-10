@@ -38,9 +38,6 @@ MONTHLY_UPLOAD_BUDGET = 500_000_000
 MAX_PIXELS = 16_000_000
 POLL_INTERVAL = 300  # seconds between Roblox status checks
 INSTALL_WINDOW = 300  # seconds; how recent a bot_add audit entry must be on join
-# Login budget: how many Discord logins are allowed in a rolling hour / day, counted across restarts.
-LOGIN_MAX_PER_HOUR = int(os.getenv("LOGIN_MAX_PER_HOUR") or 3)
-LOGIN_MAX_PER_DAY = int(os.getenv("LOGIN_MAX_PER_DAY") or 12)
 UPLOAD_LOG_CHANNEL = int(os.getenv("UPLOAD_LOG_CHANNEL_ID") or 1580052129979306088)    # live upload progress
 ASSET_LOG_CHANNEL = int(os.getenv("ASSET_LOG_CHANNEL_ID") or 1580052133468700672)      # permanent asset record
 DEPLOY_LOG_CHANNEL = int(os.getenv("DEPLOY_LOG_CHANNEL_ID") or 1580052137667207281)      # redeployment notices
@@ -699,71 +696,7 @@ async def start_web():
     return runner
 
 
-# --- Login loop with persisted rate-limit cooldown ----------------------------
-
-def budget_deadline(times: list[float], now: float) -> float:
-    """When the next login is allowed under the hourly and daily budgets (0 = now)."""
-    deadline = 0.0
-    for window, limit in ((3600, LOGIN_MAX_PER_HOUR), (86400, LOGIN_MAX_PER_DAY)):
-        recent = sorted(t for t in times if now - t < window)
-        if limit > 0 and len(recent) >= limit:
-            deadline = max(deadline, recent[len(recent) - limit] + window)
-    return deadline
-
-
-async def wait_for_cooldown():
-    """Sleep until any stored Discord cooldown has passed AND the login budget allows another attempt.
-
-    A normal start logs in immediately. Only a burst of restarts or redeploys runs into the budget,
-    which is what turned into Discord blocks before. Fails closed if MongoDB is down.
-    """
-    while True:
-        try:
-            record = await db.runtime.find_one({"_id": "discord_login_cooldown"})
-            budget = await db.runtime.find_one({"_id": "discord_login_budget"})
-            now = time.time()
-            cooldown = float((record or {}).get("until", 0))
-            spent = budget_deadline([float(t) for t in (budget or {}).get("times", [])], now)
-            deadline = max(cooldown, spent)
-        except Exception as exc:
-            log.warning("Cooldown storage unavailable (%s); login paused", type(exc).__name__)
-            await asyncio.sleep(60)
-            continue
-        remaining = math.ceil(deadline - now)
-        if remaining <= 0:
-            return
-        until = datetime.fromtimestamp(deadline, timezone.utc).isoformat()
-        reason = "Discord cooldown" if cooldown >= spent else "login budget used up"
-        log.info("Holding off Discord login until %s UTC (%s seconds): %s", until, remaining, reason)
-        await asyncio.sleep(remaining)
-
-
-async def record_login_attempt() -> bool:
-    """Count this login against the budget. False if it could not be saved (then no login happens)."""
-    try:
-        await db.runtime.update_one(
-            {"_id": "discord_login_budget"},
-            {"$push": {"times": {"$each": [time.time()], "$slice": -100}}},
-            upsert=True,
-        )
-        return True
-    except Exception as exc:
-        log.warning("Cannot record the login attempt (%s); login paused", type(exc).__name__)
-        await asyncio.sleep(60)
-        return False
-
-
-async def save_cooldown(deadline: float):
-    while True:
-        try:
-            await db.runtime.update_one(
-                {"_id": "discord_login_cooldown"}, {"$max": {"until": deadline}}, upsert=True
-            )
-            return
-        except Exception as exc:
-            log.warning("Cannot persist cooldown (%s); login paused", type(exc).__name__)
-            await asyncio.sleep(60)
-
+# --- Login loop ---------------------------------------------------------------
 
 def retry_after(exc) -> float:
     response = getattr(exc, "response", None)
@@ -781,9 +714,6 @@ async def main():
     delay = 900
     try:
         while True:
-            await wait_for_cooldown()
-            if not await record_login_attempt():
-                continue
             try:
                 async with bot:
                     await bot.start(os.environ["DISCORD_TOKEN"])
@@ -805,8 +735,6 @@ async def main():
                     await asyncio.Event().wait()
                 wait = max(delay, retry_after(exc))
                 log.warning("Discord startup failed (%s, HTTP %s). Retrying in %.0f seconds.", type(exc).__name__, status, wait)
-                if status == 429:
-                    await save_cooldown(time.time() + wait + 5)
                 await asyncio.sleep(wait + 5)
                 bot.clear()
                 delay = min(delay * 2, 7200)
