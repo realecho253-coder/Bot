@@ -13,11 +13,11 @@ log = logging.getLogger("walle.gemini")
 
 
 class GeminiVoice:
-    """Generates WALL-E lines with a 3-tier model fallback.
+    """Generates UNIT-7 lines with a 3-tier model fallback.
 
     Tiers are tried in order. A tier that fails (rate limit, outage, bad model name, timeout
     or empty answer) is put on a cooldown and the next tier answers instead. Every tier gets
-    the same WALL-E system instruction, so the persona never changes with the model.
+    the same UNIT-7 system instruction, so the persona never changes with the model.
     Returns None instead of raising when no tier can answer.
     """
 
@@ -137,7 +137,7 @@ def clean(text, max_chars: int = 400) -> str | None:
     if not text:
         return None
     text = text.strip().strip('"').strip()
-    for prefix in ("WALL-E:", "Wall-E:", "WALLE:", "WALL·E:"):
+    for prefix in ("UNIT-7:", "Unit-7:", "UNIT7:", "WALL-E:", "Wall-E:", "WALLE:"):
         if text.startswith(prefix):
             text = text[len(prefix):].strip().strip('"').strip()
     if len(text) > max_chars:

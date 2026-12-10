@@ -1,4 +1,4 @@
-"""WALL-E companion personality for the owner's DMs."""
+"""UNIT-7 companion personality for the owner's DMs."""
 
 from .companion import WallE
 from .config import WallEConfig

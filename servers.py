@@ -216,7 +216,7 @@ def build_embed(name: str, place: int, ranked: list[dict], total: int, region: s
             "and won't guess. " + note
         )
     e.description = note
-    e.set_footer(text="WALL-E • Roblox public servers")
+    e.set_footer(text="UNIT-7 • Roblox public servers")
     return e
 
 

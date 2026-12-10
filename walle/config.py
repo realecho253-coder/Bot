@@ -1,4 +1,4 @@
-"""WALL-E settings, read from environment variables."""
+"""UNIT-7 settings, read from environment variables."""
 
 import os
 from dataclasses import dataclass
@@ -58,11 +58,11 @@ class WallEConfig:
     gemini_daily_limit: int     # hard cap on Gemini calls per UTC day
     history_turns: int          # conversation turns remembered for replies
     timezone: str               # owner's timezone, for time-of-day context
-    home_channel_id: int        # server channel where WALL-E reads the owner's messages without a ping (0 = off)
+    home_channel_id: int        # server channel where UNIT-7 reads the owner's messages without a ping (0 = off)
     chat_in_servers: bool       # answer the owner's @mentions / replies in servers
     message_content: bool       # privileged intent; read server replies sent without a ping
     max_reply_chars: int        # hard cap on any AI reply
-    mood_status: bool           # show WALL-E's mood as the bot's custom status
+    mood_status: bool           # show UNIT-7's mood as the bot's custom status
     mood_refresh: float         # regenerate the status text at least this often (seconds)
     mood_min_change: float      # never change the status more often than this (seconds)
 
