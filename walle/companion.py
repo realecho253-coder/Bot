@@ -15,12 +15,11 @@ import logging
 import random
 import time
 from datetime import datetime
-from zoneinfo import ZoneInfo
 
 import discord
 from google.genai import types
 
-from .config import WallEConfig
+from .config import OWNER_TZ, WallEConfig
 from . import lines
 from .gemini import GeminiVoice
 from .mood import MoodEngine
@@ -460,8 +459,7 @@ class WallE:
     def _wrap(self, situation: str, message: str | None = None, facts: str | None = None) -> str:
         """Add time-of-day and anti-repetition context to a prompt."""
         try:
-            local = datetime.now(ZoneInfo(self.config.timezone))
-            clock = local.strftime("%A %H:%M")
+            clock = datetime.now(OWNER_TZ).strftime("%A %H:%M")
         except Exception:
             clock = None
         parts = []

@@ -31,5 +31,3 @@ services:
         value: gemini-3.1-flash-lite
       - key: GEMINI_MODEL_3
         value: gemini-3.8-flash
-      - key: WALLE_TIMEZONE
-        value: Asia/Tokyo

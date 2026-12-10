@@ -11,6 +11,7 @@ from discord import app_commands
 
 from . import lines
 from .companion import human_duration
+from .config import OWNER_TZ
 
 WALLE_YELLOW = 0xF2B33D
 FOOTER = "UNIT-7"
@@ -148,7 +149,7 @@ def setup(tree: app_commands.CommandTree, walle, *, authorized, everywhere):
     async def time_cmd(i: discord.Interaction, zone: str = ""):
         if not await authorized(i):
             return
-        tz, label = resolve_timezone(zone or walle.config.timezone)
+        tz, label = resolve_timezone(zone) if zone else (OWNER_TZ, "JST")
         now = datetime.now(tz)
         offset = now.strftime("%z")
         e = card(f"🕰️ {now.strftime('%H:%M')}", f"**{now.strftime('%A, %d %B %Y')}**\n{label} (UTC{offset[:3]}:{offset[3:]})")

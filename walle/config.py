@@ -2,9 +2,13 @@
 
 import os
 from dataclasses import dataclass
+from datetime import timedelta, timezone
 from pathlib import Path
 
 DEFAULT_PERSONALITY_FILE = Path(__file__).with_name("personality.md")
+
+# The owner's timezone, hardcoded: GMT+9 (Japan, no daylight saving). A fixed offset needs no tz database.
+OWNER_TZ = timezone(timedelta(hours=9), "JST")
 
 
 def _bool(name: str, default: bool) -> bool:
@@ -57,7 +61,6 @@ class WallEConfig:
     gemini_min_interval: float  # minimum seconds between any two Gemini calls
     gemini_daily_limit: int     # hard cap on Gemini calls per UTC day
     history_turns: int          # conversation turns remembered for replies
-    timezone: str               # owner's timezone, for time-of-day context
     home_channel_id: int        # server channel where UNIT-7 reads the owner's messages without a ping (0 = off)
     chat_in_servers: bool       # answer the owner's @mentions / replies in servers
     message_content: bool       # privileged intent; read server replies sent without a ping
@@ -90,7 +93,6 @@ class WallEConfig:
             gemini_min_interval=_num("WALLE_GEMINI_MIN_INTERVAL_SECONDS", 4),
             gemini_daily_limit=int(_num("WALLE_GEMINI_DAILY_LIMIT", 200)),
             history_turns=max(1, _int("WALLE_HISTORY_TURNS", 12)),
-            timezone=os.getenv("WALLE_TIMEZONE", "").strip() or "UTC",
             home_channel_id=_int("WALLE_HOME_CHANNEL_ID", 1580052122949390357),
             chat_in_servers=_bool("WALLE_CHAT_IN_SERVERS", True),
             message_content=_bool("WALLE_MESSAGE_CONTENT", False),

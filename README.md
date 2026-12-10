@@ -86,7 +86,6 @@ Limitations:
 | `WALLE_MOOD_STATUS` | `true` | Show mood as the bot's status |
 | `WALLE_MOOD_REFRESH_SECONDS` | `7200` | Regenerate the status text at least this often |
 | `WALLE_MOOD_MIN_CHANGE_SECONDS` | `600` | Minimum time between status changes |
-| `WALLE_TIMEZONE` | `UTC` | Your timezone, for time-of-day context |
 | `WALLE_MIN_ABSENCE_SECONDS` | `60` | Offline time that starts a new session |
 | `WALLE_TYPING_COOLDOWN_SECONDS` | `900` | Minimum time between typing reactions |
 | `WALLE_TYPING_CHANCE` | `0.35` | Chance to react once off cooldown |
@@ -99,6 +98,8 @@ Limitations:
 | `WALLE_MAX_REPLY_CHARS` | `400` | Hard cap on every AI reply |
 | `WALLE_HISTORY_TURNS` | `12` | Conversation turns sent as context |
 | `WALLE_PERSONALITY` / `WALLE_PERSONALITY_FILE` | — | Override the personality text |
+
+Time of day (the AI's sense of the hour, the sleepy mood, `/time` with no argument) uses a fixed **GMT+9 (JST)**, hardcoded in `walle/config.py` (`OWNER_TZ`).
 
 ## Log channels
 

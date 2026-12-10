@@ -5,9 +5,10 @@ import logging
 import random
 import time
 from datetime import datetime
-from zoneinfo import ZoneInfo
 
 import discord
+
+from .config import OWNER_TZ
 
 log = logging.getLogger("walle.mood")
 
@@ -57,10 +58,7 @@ class MoodEngine:
         """Pick a mood from what UNIT-7 knows. No API calls."""
         now = now or time.time()
         s = self.walle.store.state
-        try:
-            hour = datetime.now(ZoneInfo(self.config.timezone)).hour
-        except Exception:
-            hour = datetime.utcnow().hour
+        hour = datetime.now(OWNER_TZ).hour
         last_talk = max(s.last_user_message_at, s.last_bot_message_at)
         if s.session_started_at and now - s.session_started_at < 1800 and s.status != "offline":
             return "happy", "you just came back"
