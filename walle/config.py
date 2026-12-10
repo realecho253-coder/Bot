@@ -80,7 +80,7 @@ class WallEConfig:
                 os.getenv("GEMINI_MODEL_3", "").strip() or "gemini-3.8-flash",
             ),
             personality=_personality(),
-            min_absence=_num("WALLE_MIN_ABSENCE_SECONDS", 180),
+            min_absence=_num("WALLE_MIN_ABSENCE_SECONDS", 60),
             typing_cooldown=_num("WALLE_TYPING_COOLDOWN_SECONDS", 900),
             typing_chance=min(max(_num("WALLE_TYPING_CHANCE", 0.35), 0.0), 1.0),
             greeting_cooldown=_num("WALLE_GREETING_COOLDOWN_SECONDS", 1800),

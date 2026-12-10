@@ -49,7 +49,7 @@ WALL-E is a personality that lives in your DMs with the bot. Only `DISCORD_OWNER
 
 What he does:
 - **Typing reactions.** When you start typing in the DM he sometimes reacts ("oh? what's that?"). At most once per typing burst, only after the typing cooldown, with a random chance, and never mid-conversation. He can't see what you type.
-- **Welcome back.** If you go offline for at least `WALLE_MIN_ABSENCE_SECONDS` (default 3 min), your next typing in the DM gets a greeting. Once per session; shorter absences don't count.
+- **Welcome back.** When you go offline or **invisible** a countdown starts. If you come back online after at least `WALLE_MIN_ABSENCE_SECONDS` (default 60 s), your next typing in the DM or home channel gets a greeting. Once per session; shorter absences don't count, and if you kept messaging him while invisible you weren't away, so no greeting.
 - **Long silences.** After `WALLE_IDLE_AFTER_SECONDS` without talking, he reacts to hearing from you again.
 - **Replies.** He answers your DMs with the last few turns of conversation as context.
 
@@ -66,7 +66,7 @@ The **home channel** (`WALLE_HOME_CHANNEL_ID`) is read without pings, so also tu
 The bot only receives your presence if you **share a server with it**. Without one, set `WALLE_PRESENCE_ENABLED=false` (or leave it on); WALL-E then treats a gap of `WALLE_ACTIVITY_GAP_SECONDS` in DM activity as a new session.
 
 Limitations:
-- Invisible looks the same as offline.
+- Invisible looks the same as offline to a bot, which is what makes the countdown work.
 - Presence is your overall status, not per device.
 - Discord sends "typing started" about every 10 seconds while you type and never sends "stopped".
 - If you go offline and back while the bot itself is down, that absence is missed.
@@ -87,7 +87,7 @@ Limitations:
 | `WALLE_MOOD_REFRESH_SECONDS` | `7200` | Regenerate the status text at least this often |
 | `WALLE_MOOD_MIN_CHANGE_SECONDS` | `600` | Minimum time between status changes |
 | `WALLE_TIMEZONE` | `UTC` | Your timezone, for time-of-day context |
-| `WALLE_MIN_ABSENCE_SECONDS` | `180` | Offline time that starts a new session |
+| `WALLE_MIN_ABSENCE_SECONDS` | `60` | Offline time that starts a new session |
 | `WALLE_TYPING_COOLDOWN_SECONDS` | `900` | Minimum time between typing reactions |
 | `WALLE_TYPING_CHANCE` | `0.35` | Chance to react once off cooldown |
 | `WALLE_GREETING_COOLDOWN_SECONDS` | `1800` | Minimum time between greetings |

@@ -191,16 +191,14 @@ class WallE:
                 return
             if s.status == "online":
                 return  # same status reported again (one event per shared server)
-            if s.offline_since and now - s.offline_since >= self.config.min_absence:
-                self._start_session(now - s.offline_since, now)
+            if s.offline_since:
+                # The countdown starts when they went offline/invisible. If they kept typing or messaging
+                # while invisible, they were never really away, so it restarts from that last activity.
+                away = now - max(s.offline_since, s.last_user_activity_at)
+                if away >= self.config.min_absence:
+                    self._start_session(away, now)
             s.status, s.offline_since = "online", None
             await self.store.save()
-
-    def _owner_active(self, s):
-        """The owner is clearly here (typing/messaging). If presence says offline they're invisible,
-        so don't later treat their return to visible as a new session."""
-        if s.status == "offline":
-            s.status, s.offline_since = "online", None
 
     def _expire_greeting(self, s, now: float):
         if s.greeting_pending and s.session_started_at and now - s.session_started_at > GREETING_TTL:
@@ -249,7 +247,6 @@ class WallE:
         async with self._lock:
             s = self.store.state
             self._fallback_session_check(now)
-            self._owner_active(s)
             self._expire_greeting(s, now)
             previous_activity = s.last_user_activity_at
             s.last_user_activity_at = now
@@ -378,7 +375,6 @@ class WallE:
         async with self._lock:
             s = self.store.state
             self._fallback_session_check(now)
-            self._owner_active(s)
             self._expire_greeting(s, now)
             notes = [f"They're talking to you {where}."]
             greeting_ok = now - s.last_greeting_at >= self.config.greeting_cooldown
