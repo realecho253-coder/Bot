@@ -36,7 +36,6 @@ REPO = "realecho253-coder/Bot"
 MAX_UPLOAD_BYTES = 10 * 1024 * 1024
 MONTHLY_UPLOAD_BUDGET = 500_000_000
 MAX_PIXELS = 16_000_000
-LOGIN_MIN_GAP = float(os.getenv("LOGIN_MIN_GAP_SECONDS") or 600)  # min seconds between Discord login attempts, across restarts
 POLL_INTERVAL = 300  # seconds between Roblox status checks
 INSTALL_WINDOW = 300  # seconds; how recent a bot_add audit entry must be on join
 UPLOAD_LOG_CHANNEL = int(os.getenv("UPLOAD_LOG_CHANNEL_ID") or 1580052129979306088)    # live upload progress
@@ -704,10 +703,7 @@ async def wait_for_cooldown():
     while True:
         try:
             record = await db.runtime.find_one({"_id": "discord_login_cooldown"})
-            attempt = await db.runtime.find_one({"_id": "discord_login_attempt"})
-            # Wait out a Discord cooldown AND keep a minimum gap since the last login attempt,
-            # so a burst of restarts/redeploys can't turn into a burst of logins.
-            deadline = max(float((record or {}).get("until", 0)), float((attempt or {}).get("at", 0)) + LOGIN_MIN_GAP)
+            deadline = float((record or {}).get("until", 0))
         except Exception as exc:
             log.warning("Cooldown storage unavailable (%s); login paused", type(exc).__name__)
             await asyncio.sleep(60)
@@ -716,7 +712,7 @@ async def wait_for_cooldown():
         if remaining <= 0:
             return
         until = datetime.fromtimestamp(deadline, timezone.utc).isoformat()
-        log.info("Holding off Discord login until %s UTC (%s seconds): cooldown or minimum gap since the last attempt", until, remaining)
+        log.info("Holding off Discord login until %s UTC (%s seconds): Discord cooldown", until, remaining)
         await asyncio.sleep(remaining)
 
 
@@ -749,12 +745,6 @@ async def main():
     try:
         while True:
             await wait_for_cooldown()
-            try:
-                await db.runtime.update_one({"_id": "discord_login_attempt"}, {"$set": {"at": time.time()}}, upsert=True)
-            except Exception as exc:
-                log.warning("Cannot record the login attempt (%s); login paused", type(exc).__name__)
-                await asyncio.sleep(60)
-                continue
             try:
                 async with bot:
                     await bot.start(os.environ["DISCORD_TOKEN"])
