@@ -118,7 +118,12 @@ The bot needs **View Channel, Send Messages, Embed Links** in each of these chan
 ## Avoiding Discord rate limits
 
 - Slash commands are only re-uploaded when they change (a hash is stored in MongoDB).
-- If Discord returns HTTP 429 at login, the bot waits the time Discord asks for (at least 15 minutes, doubling up to 2 hours) before trying again. Nothing is held back at startup.
+- If Discord (or Cloudflare) answers HTTP 429, the full `Retry-After` is saved in MongoDB and honored across restarts, redeploys and wake-ups. No Discord request is made while it runs, and if MongoDB can't be read the bot does not log in.
+- A MongoDB lease makes sure only one instance talks to Discord, so an old and a new Render instance never overlap. SIGTERM releases the lease straight away.
+- Login, the gateway and optional startup work (command sync, polling, Gemini) are separate stages: a failed command sync or a database hiccup no longer restarts the Discord login. discord.py handles normal gateway reconnects.
+- Failures are logged once with the stage, request path, status, Discord error code, `Retry-After`, scope, whether the reply was Discord JSON or Cloudflare HTML, the next attempt in UTC and JST, and the Render instance ID. Tokens and headers are never logged.
+- Upload-log cleanup treats 403 as permanent (not retried), 404 as already deleted, waits out 429, and backs off on other errors.
+- `/health` is always 200 and never touches Discord (it reports uptime and state in headers). `/ready` is 503 until the bot is connected.
 - DMs that fail with 403/404 are dropped instead of retried forever.
 - Render's free plan shares outbound IPs with other apps, so a Discord IP ban can come from someone else's bot. If bans keep happening, move to a paid plan or a host with a dedicated IP.
 - Batch changes into fewer pushes: every push redeploys and logs in again.

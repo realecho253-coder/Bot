@@ -24,6 +24,8 @@ class GeminiVoice:
 
     def __init__(self, api_key: str, models: list[str], system_instruction: str,
                  min_interval: float, daily_limit: int, max_chars: int = 400):
+        self._api_key = api_key
+        self._closed = False
         self.client = genai.Client(api_key=api_key)
         self.models = [m for i, m in enumerate(models) if m and m not in models[:i]][:3]
         self.system_instruction = system_instruction
@@ -70,7 +72,14 @@ class GeminiVoice:
     def _block(self, model: str, seconds: float):
         self._blocked_until[model] = time.monotonic() + seconds
 
+    def _ensure_client(self):
+        """The client is closed whenever the Discord client restarts; build a fresh one on next use."""
+        if self._closed:
+            self.client = genai.Client(api_key=self._api_key)
+            self._closed = False
+
     async def _ask(self, model: str, contents, max_tokens: int, temperature: float):
+        self._ensure_client()
         response = await asyncio.wait_for(
             self.client.aio.models.generate_content(
                 model=model,
@@ -128,6 +137,7 @@ class GeminiVoice:
             return None
 
     async def aclose(self):
+        self._closed = True
         try:
             await self.client.aio.aclose()
         except Exception:
