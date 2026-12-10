@@ -39,6 +39,7 @@ REGIONS = [
 ]
 
 _cache: dict[int, tuple[float, list[dict]]] = {}
+_locks: dict[int, asyncio.Lock] = {}  # one fetch per place at a time
 _last_use: dict[int, float] = {}
 
 
@@ -58,8 +59,12 @@ async def get_json(session: aiohttp.ClientSession, url: str, params: dict | None
             if r.status >= 400:
                 raise RobloxLookupError(f"Roblox returned an error (HTTP {r.status}). Try again later.")
             return await r.json(content_type=None)
+    except RobloxLookupError:
+        raise
     except asyncio.TimeoutError:
         raise RobloxLookupError("Roblox took too long to answer. Try again.") from None
+    except ValueError:  # not JSON (e.g. an HTML error page served with HTTP 200)
+        raise RobloxLookupError("Roblox sent an unexpected reply. Try again later.") from None
     except aiohttp.ClientError:
         raise RobloxLookupError("Couldn't reach Roblox. Try again later.") from None
 
@@ -130,6 +135,11 @@ async def place_name(session, place: int) -> str:
 
 async def fetch_servers(session, place: int) -> list[dict]:
     """Open public servers for a place, following pagination. Cached briefly."""
+    async with _locks.setdefault(place, asyncio.Lock()):
+        return await _fetch_servers_locked(session, place)
+
+
+async def _fetch_servers_locked(session, place: int) -> list[dict]:
     cached = _cache.get(place)
     if cached and time.time() - cached[0] < CACHE_SECONDS:
         return cached[1]
@@ -162,10 +172,15 @@ def rank_servers(servers: list[dict]) -> list[dict]:
 
     Region is unknown, so it plays no part in the ranking.
     """
-    usable = [s for s in servers if 0 < int(s.get("playing", 0)) < int(s.get("maxPlayers", 0) or 0)]
-    room = lambda s: int(s["maxPlayers"]) - int(s["playing"])
-    comfortable = [s for s in usable if room(s) >= 2] or usable  # leave a seat for friends
-    return sorted(comfortable, key=lambda s: (-int(s["playing"]), -float(s.get("fps") or 0)))
+    def n(s, key):  # Roblox occasionally sends null for counts
+        try:
+            return int(s.get(key) or 0)
+        except (TypeError, ValueError):
+            return 0
+
+    usable = [s for s in servers if 0 < n(s, "playing") < n(s, "maxPlayers")]
+    comfortable = [s for s in usable if n(s, "maxPlayers") - n(s, "playing") >= 2] or usable  # leave a seat for friends
+    return sorted(comfortable, key=lambda s: (-n(s, "playing"), -float(s.get("fps") or 0)))
 
 
 def join_url(place: int, job_id: str) -> str:
@@ -207,7 +222,7 @@ def build_embed(name: str, place: int, ranked: list[dict], total: int, region: s
 
 # --- command -------------------------------------------------------------------
 
-def setup(tree: app_commands.CommandTree, *, authorized, everywhere):
+def setup(tree: app_commands.CommandTree, *, authorized, everywhere, flavor=None):
     @tree.command(name="server", description="Find a public Roblox server for a game")
     @everywhere
     @app_commands.describe(
@@ -229,4 +244,7 @@ def setup(tree: app_commands.CommandTree, *, authorized, everywhere):
         ranked = rank_servers(servers)
         if not ranked:
             raise RobloxLookupError(f"**{name}** has no open public servers right now (or the game is private).")
-        await i.followup.send(embed=build_embed(name, place, ranked, len(servers), region), ephemeral=True)
+        embed = build_embed(name, place, ranked, len(servers), region)
+        if flavor:
+            embed.description += f"\n\n*{await flavor('success', '/server', name)}*"
+        await i.followup.send(embed=embed, ephemeral=True)

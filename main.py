@@ -154,7 +154,11 @@ def asset_embed(row):
     return e
 
 
-async def reply(i: discord.Interaction, title, message, color=discord.Color.blurple()):
+async def reply(i: discord.Interaction, title, message, color=discord.Color.blurple(), flavor: str | None = None):
+    """Send an ephemeral embed. flavor="success"/"failure" adds a short in-character reaction line."""
+    if flavor:
+        line = await walle.flavor(flavor, f"/{getattr(i.command, 'name', 'command')}", str(message))
+        message = f"{message}\n\n*{line}*"
     e = panel(title, message, color)
     if i.response.is_done():
         await i.followup.send(embed=e, ephemeral=True)
@@ -424,6 +428,10 @@ async def upload(i: discord.Interaction, attachment: discord.Attachment, access:
             raise RuntimeError("Roblox did not return an operation ID.")
     except Exception as exc:
         await upload_log.update(log_id, "failed", detail=str(exc)[:300], **log_info)
+        try:  # nothing was uploaded, so give the monthly allowance back
+            await db.usage.update_one({"_id": month}, {"$inc": {"bytes": -attachment.size}})
+        except Exception:
+            log.warning("Could not refund the upload budget", exc_info=True)
         raise
     await upload_log.update(log_id, "processing", **log_info)
     await jobs.update_one(
@@ -438,7 +446,7 @@ async def upload(i: discord.Interaction, attachment: discord.Attachment, access:
         i, "Upload submitted",
         f"**Name:** {name}\n**Requested access:** {access}\n**Status:** Processing\n"
         "Updates will arrive by DM. The bot does not change access; set it in Creator Hub.",
-        discord.Color.orange(),
+        discord.Color.orange(), flavor="success",
     )
 
 
@@ -473,7 +481,7 @@ async def check_operations():
                     f"Upload processed: {job['name']} — asset ID {aid}. Moderation is pending. "
                     f"Requested access: {job['requested_access']}. Set access in Creator Hub."
                 )
-            await jobs.update_one({"_id": job["_id"]}, {"$set": {"state": "notification", "message": message}})
+            await jobs.update_one({"_id": job["_id"]}, {"$set": {"state": "notification", "message": message, "result": "failed" if result.get("error") else "ok"}})
         except Exception:
             log.warning("Operation polling failed; will retry", exc_info=True)
 
@@ -498,11 +506,13 @@ async def check_moderation():
 async def send_notifications():
     async for row in assets.find({"notice_pending": True}).limit(10):
         text = f"{row['name']} ({row['asset_id']}): {row['status']}."
+        text += f"\n\n*{await walle.flavor('success' if row['status'] == 'Approved' else 'failure', 'upload moderation', text)}*"
         if await notify(text, row.get("recipient", OWNER)) is not False:
             await assets.update_one({"_id": row["_id"]}, {"$set": {"notice_pending": False}})
         await asyncio.sleep(1)
     async for job in jobs.find({"state": "notification"}).limit(10):
-        if await notify(job["message"], job.get("recipient", OWNER)) is not False:
+        text = job["message"] + f"\n\n*{await walle.flavor('failure' if job.get('result') == 'failed' else 'success', 'upload', job['message'])}*"
+        if await notify(text, job.get("recipient", OWNER)) is not False:
             await jobs.update_one({"_id": job["_id"]}, {"$set": {"state": "done"}})
         await asyncio.sleep(1)
 
@@ -516,6 +526,41 @@ async def poll():
             except Exception:
                 log.warning("%s failed; will retry", step.__name__, exc_info=True)
         await asyncio.sleep(POLL_INTERVAL)
+
+
+# --- Live data for the AI -------------------------------------------------------
+
+async def bot_facts() -> str:
+    """A compact snapshot of the bot's real state, given to the AI so it can answer questions about it."""
+    month = datetime.now(timezone.utc).strftime("%Y-%m")
+    group = {"group_id": GROUP}
+    waiting_filter = {**group, "status": {"$nin": ["Approved", "Rejected", "Archived"]}}
+    total = await assets.count_documents(group)
+    approved = await assets.count_documents({**group, "status": "Approved"})
+    rejected = await assets.count_documents({**group, "status": "Rejected"})
+    waiting = [r async for r in assets.find(waiting_filter).limit(5)]
+    waiting_count = await assets.count_documents(waiting_filter)
+    uploading = [j async for j in jobs.find({"state": "pending"}).limit(5)]
+    uploading_count = await jobs.count_documents({"state": "pending"})
+    failed = await jobs.count_documents({"result": "failed"})
+    recent = [r async for r in assets.find(group).sort("_id", -1).limit(5)]
+    used = ((await db.usage.find_one({"_id": month})) or {}).get("bytes", 0)
+
+    def names(rows, key="name"):
+        return ", ".join(str(r.get(key, "?"))[:40] for r in rows) or "none"
+
+    lines = [
+        f"Assets uploaded and tracked: {total} (approved {approved}, rejected {rejected}, awaiting moderation {waiting_count}).",
+        f"Uploads currently processing on Roblox: {uploading_count} ({names(uploading)}).",
+        f"Assets waiting for moderation: {waiting_count} ({names(waiting)}).",
+        f"Failed uploads (all time): {failed}.",
+        f"Upload data used this month: {used / 1_000_000:.1f} MB of {MONTHLY_UPLOAD_BUDGET / 1_000_000:.0f} MB.",
+        "Most recent uploads: " + (", ".join(f"{r.get('name', '?')[:40]} (ID {r['asset_id']}, {r.get('type')}, {r.get('status')})" for r in recent) or "none") + ".",
+    ]
+    return "\n".join(lines)
+
+
+walle.context_provider = bot_facts
 
 
 # --- Slash commands ------------------------------------------------------------
@@ -587,7 +632,7 @@ async def edit(i: discord.Interaction, asset_id: str, name: str = "", descriptio
     form = FormData()
     form.add_field("request", json.dumps(patch), content_type="application/json")
     await roblox("PATCH", f"assets/{asset_id}", params={"updateMask": ",".join(patch)}, data=form)
-    await reply(i, "Edit submitted", f"Asset ID: `{asset_id}`\nRoblox accepted the request.", discord.Color.orange())
+    await reply(i, "Edit submitted", f"Asset ID: `{asset_id}`\nRoblox accepted the request.", discord.Color.orange(), flavor="success")
 
 
 @tree.command(name="delete", description="Get instructions to archive a tracked asset")
@@ -605,7 +650,7 @@ async def delete(i: discord.Interaction, asset_id: str):
 
 
 walle_commands.setup(tree, walle, authorized=authorized, everywhere=everywhere)
-server_commands.setup(tree, authorized=authorized, everywhere=everywhere)
+server_commands.setup(tree, authorized=authorized, everywhere=everywhere, flavor=walle.flavor)
 
 
 @tree.error
@@ -625,7 +670,7 @@ async def on_command_error(i: discord.Interaction, exc):
     if "<html" in msg.lower() or "<!doctype" in msg.lower():
         msg = "External API returned an HTML error page."
     try:
-        await reply(i, "Request failed", msg, discord.Color.red())
+        await reply(i, "Request failed", msg, discord.Color.red(), flavor="failure")
     except discord.HTTPException as delivery:
         log.warning("Could not deliver error embed: HTTP %s code=%s", delivery.status, delivery.code)
 

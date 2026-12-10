@@ -31,12 +31,17 @@ class UploadLog:
         self.delete_after = delete_after
         self.entries = db.upload_logs  # {_id: message id, delete_at: epoch or None}
         self._channel = None
+        self._retry_at = 0.0
+        self._tasks: set[asyncio.Task] = set()  # keep references so timers aren't garbage collected
 
     async def _get_channel(self):
         if self._channel is None:
+            if time.time() < self._retry_at:
+                return None  # recently failed; don't hit the API again for a few minutes
             try:
                 self._channel = self.bot.get_channel(self.channel_id) or await self.bot.fetch_channel(self.channel_id)
             except discord.HTTPException as exc:
+                self._retry_at = time.time() + 300
                 log.warning("Cannot access upload log channel %s (HTTP %s); check the bot's permissions", self.channel_id, exc.status)
                 return None
         return self._channel
@@ -65,7 +70,7 @@ class UploadLog:
             return None
         try:
             message = await channel.send(embed=self._embed("uploading", info), allowed_mentions=discord.AllowedMentions.none())
-            await self.entries.update_one({"_id": message.id}, {"$set": {"delete_at": None}}, upsert=True)
+            await self.entries.update_one({"_id": message.id}, {"$set": {"delete_at": None, "created": time.time()}}, upsert=True)
             return message.id
         except discord.HTTPException as exc:
             log.warning("Could not post to the upload log (HTTP %s)", exc.status)
@@ -88,7 +93,9 @@ class UploadLog:
             return
         if stage in FINAL:
             await self.entries.update_one({"_id": message_id}, {"$set": {"delete_at": time.time() + self.delete_after}}, upsert=True)
-            asyncio.create_task(self._delete_later(message_id))
+            task = asyncio.create_task(self._delete_later(message_id))
+            self._tasks.add(task)
+            task.add_done_callback(self._tasks.discard)
 
     async def _delete_later(self, message_id: int):
         await asyncio.sleep(self.delete_after)
@@ -112,6 +119,10 @@ class UploadLog:
         async for entry in self.entries.find({"delete_at": {"$lte": time.time()}}).limit(20):
             await self._delete(entry["_id"])
             await asyncio.sleep(1)
+        # Messages whose upload never reached a final stage (e.g. the bot restarted mid-upload).
+        async for entry in self.entries.find({"delete_at": None, "created": {"$lte": time.time() - 86400}}).limit(20):
+            await self._delete(entry["_id"])
+            await asyncio.sleep(1)
 
 
 STATUS_COLORS = {"Approved": discord.Color.green(), "Rejected": discord.Color.red()}
@@ -124,12 +135,16 @@ class AssetArchive:
         self.bot = bot
         self.channel_id = channel_id
         self._channel = None
+        self._retry_at = 0.0
 
     async def _get_channel(self):
         if self._channel is None:
+            if time.time() < self._retry_at:
+                return None
             try:
                 self._channel = self.bot.get_channel(self.channel_id) or await self.bot.fetch_channel(self.channel_id)
             except discord.HTTPException as exc:
+                self._retry_at = time.time() + 300
                 log.warning("Cannot access asset log channel %s (HTTP %s); check the bot's permissions", self.channel_id, exc.status)
                 return None
         return self._channel
@@ -138,7 +153,7 @@ class AssetArchive:
     def _embed(info: dict, status: str) -> discord.Embed:
         aid = info["asset_id"]
         e = discord.Embed(
-            title=info.get("name", "Asset"),
+            title=str(info.get("name") or "Asset")[:250],
             url=f"https://create.roblox.com/store/asset/{aid}",
             color=STATUS_COLORS.get(status, discord.Color.gold()),
             timestamp=datetime.now(timezone.utc),
@@ -164,8 +179,8 @@ class AssetArchive:
         try:
             message = await channel.send(embed=self._embed(info, status), allowed_mentions=discord.AllowedMentions.none())
             return message.id
-        except discord.HTTPException as exc:
-            log.warning("Could not post to the asset log (HTTP %s)", exc.status)
+        except Exception as exc:  # logging must never break an upload
+            log.warning("Could not post to the asset log (%s)", getattr(exc, "status", type(exc).__name__))
             return None
 
     async def update_status(self, message_id: int | None, status: str, **info):
@@ -176,5 +191,5 @@ class AssetArchive:
             return
         try:
             await channel.get_partial_message(message_id).edit(embed=self._embed(info, status))
-        except discord.HTTPException as exc:
-            log.warning("Could not update asset log message (HTTP %s)", exc.status)
+        except Exception as exc:
+            log.warning("Could not update asset log message (%s)", getattr(exc, "status", type(exc).__name__))
