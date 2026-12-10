@@ -5,8 +5,8 @@ import hashlib
 import io
 import json
 import logging
-import math
 import os
+import signal
 import time
 from datetime import datetime, timezone
 
@@ -17,6 +17,7 @@ from PIL import Image
 from pymongo import AsyncMongoClient
 
 import servers as server_commands
+from lifecycle import INSTANCE_ID, Supervisor, retry_after
 from uploadlog import AssetArchive, UploadLog
 from walle import WallE, WallEConfig
 from walle import commands as walle_commands
@@ -38,6 +39,7 @@ MONTHLY_UPLOAD_BUDGET = 500_000_000
 MAX_PIXELS = 16_000_000
 POLL_INTERVAL = 300  # seconds between Roblox status checks
 INSTALL_WINDOW = 300  # seconds; how recent a bot_add audit entry must be on join
+AUDIT_RETRY_SECONDS = 86400  # after a 403 on the audit log, don't ask again for this long
 UPLOAD_LOG_CHANNEL = int(os.getenv("UPLOAD_LOG_CHANNEL_ID") or 1580052129979306088)    # live upload progress
 ASSET_LOG_CHANNEL = int(os.getenv("ASSET_LOG_CHANNEL_ID") or 1580052133468700672)      # permanent asset record
 DEPLOY_LOG_CHANNEL = int(os.getenv("DEPLOY_LOG_CHANNEL_ID") or 1580052137667207281)      # redeployment notices
@@ -71,15 +73,12 @@ class Bot(discord.Client):
             status=discord.Status.online,
         )
         self.tree = app_commands.CommandTree(self)
+        self.worker: asyncio.Task | None = None
+        self.deploy_task: asyncio.Task | None = None
 
     async def setup_hook(self):
+        # Local only: no Discord request here, so a failure can never be mistaken for a login failure.
         self.http_session = ClientSession(timeout=ClientTimeout(total=60))
-        await assets.create_index("asset_id", unique=True)
-        await jobs.create_index("operation", unique=True)
-        await sync_commands_if_changed()
-        await walle.start()
-        self.deploy_task = asyncio.create_task(deployment_notice())
-        self.worker = asyncio.create_task(poll())
 
     async def close(self):
         for name in ("worker", "deploy_task"):
@@ -87,8 +86,11 @@ class Bot(discord.Client):
             if task is not None:
                 task.cancel()
                 await asyncio.gather(task, return_exceptions=True)
-        if hasattr(self, "http_session"):
-            await self.http_session.close()
+                setattr(self, name, None)
+        await upload_log.close()
+        session = getattr(self, "http_session", None)
+        if session is not None:
+            await session.close()
         await walle.close()
         await super().close()
 
@@ -105,17 +107,54 @@ async def sync_commands_if_changed():
     """Upload slash commands only when they changed; Discord rate limits re-syncing."""
     payload = sorted((c.to_dict(tree) for c in tree.get_commands()), key=lambda c: c["name"])
     digest = hashlib.sha256(json.dumps(payload, sort_keys=True, default=str).encode()).hexdigest()
-    record = await db.runtime.find_one({"_id": "command_sync"})
+    key = f"command_sync:{bot.application_id}"  # one record per Discord application
+    record = await db.runtime.find_one({"_id": key})
+    if not record:  # records written before this change had no application id; accept a matching one
+        legacy = await db.runtime.find_one({"_id": "command_sync"})
+        if legacy and legacy.get("hash") == digest:
+            await db.runtime.update_one({"_id": key}, {"$set": {"hash": digest, "synced": legacy.get("synced")}}, upsert=True)
+            record = legacy
     if record and record.get("hash") == digest:
         log.info("Slash commands unchanged; skipping sync")
         return
     await tree.sync()
     await db.runtime.update_one(
-        {"_id": "command_sync"},
+        {"_id": key},
         {"$set": {"hash": digest, "synced": datetime.now(timezone.utc)}},
         upsert=True,
     )
     log.info("Slash commands synced")
+
+
+async def sync_commands_with_retry():
+    """Command sync is optional: a failure never restarts the login. Retry a couple of times, politely."""
+    for wait in (0, 900, 3600):
+        if wait:
+            await asyncio.sleep(wait)
+        try:
+            await sync_commands_if_changed()
+            return
+        except discord.HTTPException as exc:
+            hint = retry_after(exc)
+            log.warning("Slash command sync failed (HTTP %s); existing commands keep working", exc.status)
+            if hint > wait:
+                await asyncio.sleep(hint - wait)
+        except Exception as exc:
+            log.warning("Slash command sync failed (%s); existing commands keep working", type(exc).__name__)
+    log.warning("Giving up on slash command sync until the next start")
+
+
+async def after_ready():
+    """Optional startup work. It runs only once the gateway is ready and can never restart the login."""
+    try:
+        await walle.start()
+    except Exception:
+        log.warning("UNIT-7 state could not be loaded", exc_info=True)
+    if bot.worker is None:
+        bot.worker = asyncio.create_task(poll())
+    if bot.deploy_task is None:
+        bot.deploy_task = asyncio.create_task(deployment_notice())
+    await sync_commands_with_retry()
 
 
 async def dm_user(user_id: int):
@@ -204,7 +243,9 @@ async def verify_guild(guild: discord.Guild, max_age=None, attempts=1):
         except discord.Forbidden:
             # Without "View Audit Log" we cannot tell who installed the bot. Stay, but leave
             # the server unverified: commands there are refused until it is verified.
+            # Remember the 403 so later starts don't ask again for a day.
             log.warning("No audit log access in guild %s; leaving it unverified", guild.id)
+            await db.guild_installs.update_one({"_id": str(guild.id)}, {"$set": {"audit_denied_at": time.time()}}, upsert=True)
             return
         except discord.HTTPException:
             log.warning("Audit log lookup failed in guild %s", guild.id)
@@ -214,7 +255,9 @@ async def verify_guild(guild: discord.Guild, max_age=None, attempts=1):
         await asyncio.sleep(2)  # the audit entry can lag behind the join event
 
     if installer in ALLOWED:
-        await db.guild_installs.update_one({"_id": str(guild.id)}, {"$set": {"installer": installer}}, upsert=True)
+        await db.guild_installs.update_one(
+            {"_id": str(guild.id)}, {"$set": {"installer": installer}, "$unset": {"audit_denied_at": ""}}, upsert=True
+        )
         return True
     log.info("Leaving guild %s: installer %s is not authorized", guild.id, installer)
     await db.guild_installs.delete_one({"_id": str(guild.id)})
@@ -286,6 +329,8 @@ async def on_ready():
     for guild in list(bot.guilds):
         record = await db.guild_installs.find_one({"_id": str(guild.id)})
         if not record or record.get("installer") not in ALLOWED:
+            if record and time.time() - record.get("audit_denied_at", 0) < AUDIT_RETRY_SECONDS:
+                continue  # a recent 403 on the audit log; asking again would just fail again
             await verify_guild(guild)
             await asyncio.sleep(2)
 
@@ -676,13 +721,30 @@ async def on_command_error(i: discord.Interaction, exc):
 
 # --- Web server (Render health checks) ---------------------------------------
 
+STARTED = time.monotonic()
+supervisor: Supervisor | None = None
+_last_health = [time.monotonic()]
+
+
+def bot_state() -> str:
+    return supervisor.state if supervisor else "starting"
+
+
 async def health(request):
-    # Always 200 so Render and uptime pingers keep the service up while the bot logs in.
-    return web.Response(text="OK" if bot.is_ready() else "WAIT", headers={"Cache-Control": "no-store"})
+    """Lightweight and always 200 (also during a Discord cooldown). It never touches Discord."""
+    now = time.monotonic()
+    idle = now - _last_health[0]
+    _last_health[0] = now
+    if idle > 1200:
+        # Render spins free services down after ~15 idle minutes; a long gap means this request woke it.
+        log.info("Health request after %.0f s without traffic (the instance was probably asleep)", idle)
+    headers = {"Cache-Control": "no-store", "X-Uptime-Seconds": str(int(now - STARTED)), "X-Bot-State": bot_state()[:120]}
+    return web.Response(text="OK" if bot.is_ready() else "WAIT", headers=headers)
 
 
 async def readiness(request):
-    return web.Response(text="OK" if bot.is_ready() else "WAIT", status=200 if bot.is_ready() else 503)
+    ready = bot.is_ready()
+    return web.Response(text="OK" if ready else f"WAIT: {bot_state()}", status=200 if ready else 503)
 
 
 async def start_web():
@@ -696,48 +758,35 @@ async def start_web():
     return runner
 
 
-# --- Login loop ---------------------------------------------------------------
+# --- Startup -------------------------------------------------------------------
 
-def retry_after(exc) -> float:
-    response = getattr(exc, "response", None)
-    if response is None:
-        return 0.0
-    try:
-        value = float(response.headers.get("Retry-After", "0"))
-        return value if math.isfinite(value) else 0.0
-    except (ValueError, TypeError):
-        return 0.0
+async def prepare_database():
+    """MongoDB first: the cooldown and the instance lease live there. No Discord request is made."""
+    while True:
+        try:
+            await db.command("ping")
+            await assets.create_index("asset_id", unique=True)
+            await jobs.create_index("operation", unique=True)
+            return
+        except Exception as exc:
+            log.warning("MongoDB not reachable yet (%s); not logging in. Retrying in 15 s", type(exc).__name__)
+            await asyncio.sleep(15)
 
 
 async def main():
-    runner = await start_web()
-    delay = 900
+    global supervisor
+    log.info("Starting instance %s", INSTANCE_ID)
+    runner = await start_web()  # 1. health server first, so Render and the cron ping see 200 immediately
     try:
-        while True:
+        await prepare_database()  # 2. MongoDB
+        supervisor = Supervisor(bot, os.environ["DISCORD_TOKEN"], db.runtime, log, after_ready=after_ready)
+        loop = asyncio.get_running_loop()
+        for name in ("SIGTERM", "SIGINT"):  # Render sends SIGTERM on deploy: release the lease quickly
             try:
-                async with bot:
-                    await bot.start(os.environ["DISCORD_TOKEN"])
-                return
-            except discord.LoginFailure:
-                log.error("Discord token rejected. Fix DISCORD_TOKEN and redeploy. Not retrying.")
-                await asyncio.Event().wait()
-            except discord.PrivilegedIntentsRequired:
-                log.error(
-                    "Discord refused a privileged intent. Enable Presence, Server Members and Message Content in the "
-                    "Developer Portal (Bot > Privileged Gateway Intents), then redeploy. To run without them, "
-                    "set WALLE_PRESENCE_ENABLED=false and WALLE_HOME_CHANNEL_ID=0."
-                )
-                await asyncio.Event().wait()
-            except Exception as exc:
-                status = getattr(exc, "status", None)
-                if status in (401, 403):
-                    log.error("Discord access denied (HTTP %s). Fix configuration and redeploy.", status)
-                    await asyncio.Event().wait()
-                wait = max(delay, retry_after(exc))
-                log.warning("Discord startup failed (%s, HTTP %s). Retrying in %.0f seconds.", type(exc).__name__, status, wait)
-                await asyncio.sleep(wait + 5)
-                bot.clear()
-                delay = min(delay * 2, 7200)
+                loop.add_signal_handler(getattr(signal, name), supervisor.request_shutdown)
+            except (NotImplementedError, RuntimeError):
+                pass
+        await supervisor.run()  # 3-9. lease, cooldown, login, gateway, optional startup, keep the lease
     finally:
         await runner.cleanup()
         await db.client.close()
