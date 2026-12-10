@@ -118,8 +118,7 @@ The bot needs **View Channel, Send Messages, Embed Links** in each of these chan
 ## Avoiding Discord rate limits
 
 - Slash commands are only re-uploaded when they change (a hash is stored in MongoDB).
-- If Discord returns HTTP 429 at login, the cooldown is saved in MongoDB and honored across restarts.
-- The bot never attempts a Discord login less than `LOGIN_MIN_GAP_SECONDS` (default 10 min) after the previous attempt, even across restarts and redeploys, so a burst of deploys can't become a burst of logins. A deploy may therefore take up to 10 minutes to come online.
+- If Discord returns HTTP 429 at login, the bot waits the time Discord asks for (at least 15 minutes, doubling up to 2 hours) before trying again. Nothing is held back at startup.
 - DMs that fail with 403/404 are dropped instead of retried forever.
 - Render's free plan shares outbound IPs with other apps, so a Discord IP ban can come from someone else's bot. If bans keep happening, move to a paid plan or a host with a dedicated IP.
 - Batch changes into fewer pushes: every push redeploys and logs in again.
