@@ -1,4 +1,4 @@
-"""WALL-E: a companion personality that lives in the owner's DMs.
+"""UNIT-7: a companion personality that lives in the owner's DMs.
 
 Signals used (all from Discord's official bot gateway):
   * TYPING_START in the owner's DM (DIRECT_MESSAGE_TYPING intent). Tells us *that*
@@ -15,12 +15,11 @@ import logging
 import random
 import time
 from datetime import datetime
-from zoneinfo import ZoneInfo
 
 import discord
 from google.genai import types
 
-from .config import WallEConfig
+from .config import OWNER_TZ, WallEConfig
 from . import lines
 from .gemini import GeminiVoice
 from .mood import MoodEngine
@@ -80,7 +79,7 @@ class WallE:
 
     @staticmethod
     def intents(config: WallEConfig, base: discord.Intents) -> discord.Intents:
-        """Add the gateway intents WALL-E needs to the bot's existing intents."""
+        """Add the gateway intents UNIT-7 needs to the bot's existing intents."""
         if not config.enabled:
             return base
         base.dm_messages = True
@@ -98,7 +97,7 @@ class WallE:
 
     def register(self):
         if not self.enabled:
-            log.info("WALL-E disabled (set GEMINI_API_KEY and WALLE_ENABLED=true to enable)")
+            log.info("UNIT-7 disabled (set GEMINI_API_KEY and WALLE_ENABLED=true to enable)")
             return
         bot = self.bot
 
@@ -119,7 +118,7 @@ class WallE:
         @bot.event
         async def on_message(message: discord.Message):
             if message.author.bot or message.author.id != self.owner_id:
-                return  # only the owner can talk to WALL-E
+                return  # only the owner can talk to UNIT-7
             if message.guild is None or self.is_home(message.channel.id) or self._is_addressed_in_server(message):
                 await self._safely(self.on_owner_message(message))
 
@@ -142,7 +141,7 @@ class WallE:
                 user = self.bot.get_user(self.owner_id) or await self.bot.fetch_user(self.owner_id)
                 self._dm = user.dm_channel or await user.create_dm()
             except discord.HTTPException:
-                log.warning("WALL-E could not open the owner's DM channel")
+                log.warning("UNIT-7 could not open the owner's DM channel")
 
     async def close(self):
         if self._typing_task:
@@ -166,7 +165,7 @@ class WallE:
                 await self.on_owner_presence(member.status)
                 return
         log.warning(
-            "WALL-E: you don't share a server with the bot, so Discord sends no presence updates. "
+            "UNIT-7: you don't share a server with the bot, so Discord sends no presence updates. "
             "Falling back to DM activity gaps (%ss) to detect new sessions.", int(self.config.activity_gap)
         )
 
@@ -174,7 +173,7 @@ class WallE:
         try:
             await coro
         except Exception:
-            log.exception("WALL-E handler failed")
+            log.exception("UNIT-7 handler failed")
 
     # --- presence / sessions ----------------------------------------------------
 
@@ -191,16 +190,14 @@ class WallE:
                 return
             if s.status == "online":
                 return  # same status reported again (one event per shared server)
-            if s.offline_since and now - s.offline_since >= self.config.min_absence:
-                self._start_session(now - s.offline_since, now)
+            if s.offline_since:
+                # The countdown starts when they went offline/invisible. If they kept typing or messaging
+                # while invisible, they were never really away, so it restarts from that last activity.
+                away = now - max(s.offline_since, s.last_user_activity_at)
+                if away >= self.config.min_absence:
+                    self._start_session(away, now)
             s.status, s.offline_since = "online", None
             await self.store.save()
-
-    def _owner_active(self, s):
-        """The owner is clearly here (typing/messaging). If presence says offline they're invisible,
-        so don't later treat their return to visible as a new session."""
-        if s.status == "offline":
-            s.status, s.offline_since = "online", None
 
     def _expire_greeting(self, s, now: float):
         if s.greeting_pending and s.session_started_at and now - s.session_started_at > GREETING_TTL:
@@ -220,7 +217,7 @@ class WallE:
         s.session_started_at = now
         s.greeting_pending = True
         s.away_seconds = away
-        log.info("WALL-E: new session %s after %s away", s.session, human_duration(away))
+        log.info("UNIT-7: new session %s after %s away", s.session, human_duration(away))
         if self.mood:
             self.mood.nudge()
 
@@ -249,7 +246,6 @@ class WallE:
         async with self._lock:
             s = self.store.state
             self._fallback_session_check(now)
-            self._owner_active(s)
             self._expire_greeting(s, now)
             previous_activity = s.last_user_activity_at
             s.last_user_activity_at = now
@@ -320,13 +316,13 @@ class WallE:
         except asyncio.CancelledError:
             pass
         except Exception:
-            log.exception("WALL-E typing reaction failed")
+            log.exception("UNIT-7 typing reaction failed")
 
     # --- messages --------------------------------------------------------------
 
     def _message_text(self, message: discord.Message) -> str:
         text = message.content
-        if self.bot.user:  # drop "@WALL-E" from server mentions
+        if self.bot.user:  # drop "@UNIT-7" from server mentions
             for token in (f"<@{self.bot.user.id}>", f"<@!{self.bot.user.id}>"):
                 text = text.replace(token, "")
         text = text.strip()
@@ -335,7 +331,7 @@ class WallE:
         return text
 
     def _is_addressed_in_server(self, message: discord.Message) -> bool:
-        """True if the owner mentioned WALL-E or replied to one of his messages in a server."""
+        """True if the owner mentioned UNIT-7 or replied to one of its messages in a server."""
         if not self.config.chat_in_servers or self.bot.user is None:
             return False
         if self.bot.user in message.mentions:
@@ -344,7 +340,7 @@ class WallE:
         return bool(ref and isinstance(ref.resolved, discord.Message) and ref.resolved.author.id == self.bot.user.id)
 
     async def on_owner_message(self, message: discord.Message):
-        """Owner DMed WALL-E, or mentioned/replied to him in a server."""
+        """Owner DMed UNIT-7, or mentioned/replied to it in a server."""
         text = self._message_text(message)
         if not text:
             # A server reply without a ping has no content unless the Message Content intent is on.
@@ -378,7 +374,6 @@ class WallE:
         async with self._lock:
             s = self.store.state
             self._fallback_session_check(now)
-            self._owner_active(s)
             self._expire_greeting(s, now)
             notes = [f"They're talking to you {where}."]
             greeting_ok = now - s.last_greeting_at >= self.config.greeting_cooldown
@@ -464,8 +459,7 @@ class WallE:
     def _wrap(self, situation: str, message: str | None = None, facts: str | None = None) -> str:
         """Add time-of-day and anti-repetition context to a prompt."""
         try:
-            local = datetime.now(ZoneInfo(self.config.timezone))
-            clock = local.strftime("%A %H:%M")
+            clock = datetime.now(OWNER_TZ).strftime("%A %H:%M")
         except Exception:
             clock = None
         parts = []
@@ -490,7 +484,7 @@ class WallE:
         try:
             return self.bot.get_channel(channel_id) or await self.bot.fetch_channel(channel_id)
         except discord.HTTPException:
-            log.warning("WALL-E cannot access channel %s", channel_id)
+            log.warning("UNIT-7 cannot access channel %s", channel_id)
             return None
 
     async def _send(self, line: str, remember: bool = True, channel_id: int | None = None):
@@ -504,7 +498,7 @@ class WallE:
                 user = self.bot.get_user(self.owner_id) or await self.bot.fetch_user(self.owner_id)
                 channel = self._dm = user.dm_channel or await user.create_dm()
             except discord.HTTPException:
-                log.warning("WALL-E could not open the owner's DM channel")
+                log.warning("UNIT-7 could not open the owner's DM channel")
                 return False
         return await self._deliver(line, channel, remember=remember)
 
@@ -515,14 +509,14 @@ class WallE:
             else:
                 await channel.send(line, allowed_mentions=discord.AllowedMentions.none())
         except discord.HTTPException as exc:
-            log.warning("WALL-E could not send a message (HTTP %s)", exc.status)
+            log.warning("UNIT-7 could not send a message (HTTP %s)", exc.status)
             return False
         if remember:
             await self.record(line)
         return True
 
     async def record(self, line: str):
-        """Remember a line WALL-E said (history, anti-repetition, timing)."""
+        """Remember a line UNIT-7 said (history, anti-repetition, timing)."""
         async with self._lock:
             s = self.store.state
             s.last_bot_message_at = time.time()

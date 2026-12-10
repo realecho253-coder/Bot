@@ -60,7 +60,7 @@ class UploadLog:
             e.add_field(name="Asset ID", value=f"[{aid}](https://create.roblox.com/store/asset/{aid})")
         if info.get("detail"):
             e.add_field(name="Details", value=str(info["detail"])[:500], inline=False)
-        e.set_footer(text="WALL-E • Upload log")
+        e.set_footer(text="UNIT-7 • Upload log")
         return e
 
     async def start(self, **info) -> int | None:
@@ -169,7 +169,7 @@ class AssetArchive:
         e.add_field(name="Links", value=f"[Creator Hub](https://create.roblox.com/store/asset/{aid}) • [Roblox](https://www.roblox.com/library/{aid})", inline=False)
         # Image goes at the bottom of the embed; the timestamp param avoids a stale cached preview.
         e.set_image(url=f"https://www.roblox.com/asset-thumbnail/image?assetId={aid}&width=420&height=420&format=png&t={int(time.time())}")
-        e.set_footer(text="WALL-E • Asset log")
+        e.set_footer(text="UNIT-7 • Asset log")
         return e
 
     async def post(self, status: str = "Uploaded; moderation pending", **info) -> int | None:

@@ -1,10 +1,14 @@
-"""WALL-E settings, read from environment variables."""
+"""UNIT-7 settings, read from environment variables."""
 
 import os
 from dataclasses import dataclass
+from datetime import timedelta, timezone
 from pathlib import Path
 
 DEFAULT_PERSONALITY_FILE = Path(__file__).with_name("personality.md")
+
+# The owner's timezone, hardcoded: GMT+9 (Japan, no daylight saving). A fixed offset needs no tz database.
+OWNER_TZ = timezone(timedelta(hours=9), "JST")
 
 
 def _bool(name: str, default: bool) -> bool:
@@ -57,12 +61,11 @@ class WallEConfig:
     gemini_min_interval: float  # minimum seconds between any two Gemini calls
     gemini_daily_limit: int     # hard cap on Gemini calls per UTC day
     history_turns: int          # conversation turns remembered for replies
-    timezone: str               # owner's timezone, for time-of-day context
-    home_channel_id: int        # server channel where WALL-E reads the owner's messages without a ping (0 = off)
+    home_channel_id: int        # server channel where UNIT-7 reads the owner's messages without a ping (0 = off)
     chat_in_servers: bool       # answer the owner's @mentions / replies in servers
     message_content: bool       # privileged intent; read server replies sent without a ping
     max_reply_chars: int        # hard cap on any AI reply
-    mood_status: bool           # show WALL-E's mood as the bot's custom status
+    mood_status: bool           # show UNIT-7's mood as the bot's custom status
     mood_refresh: float         # regenerate the status text at least this often (seconds)
     mood_min_change: float      # never change the status more often than this (seconds)
 
@@ -80,7 +83,7 @@ class WallEConfig:
                 os.getenv("GEMINI_MODEL_3", "").strip() or "gemini-3.8-flash",
             ),
             personality=_personality(),
-            min_absence=_num("WALLE_MIN_ABSENCE_SECONDS", 180),
+            min_absence=_num("WALLE_MIN_ABSENCE_SECONDS", 60),
             typing_cooldown=_num("WALLE_TYPING_COOLDOWN_SECONDS", 900),
             typing_chance=min(max(_num("WALLE_TYPING_CHANCE", 0.35), 0.0), 1.0),
             greeting_cooldown=_num("WALLE_GREETING_COOLDOWN_SECONDS", 1800),
@@ -90,7 +93,6 @@ class WallEConfig:
             gemini_min_interval=_num("WALLE_GEMINI_MIN_INTERVAL_SECONDS", 4),
             gemini_daily_limit=int(_num("WALLE_GEMINI_DAILY_LIMIT", 200)),
             history_turns=max(1, _int("WALLE_HISTORY_TURNS", 12)),
-            timezone=os.getenv("WALLE_TIMEZONE", "").strip() or "UTC",
             home_channel_id=_int("WALLE_HOME_CHANNEL_ID", 1580052122949390357),
             chat_in_servers=_bool("WALLE_CHAT_IN_SERVERS", True),
             message_content=_bool("WALLE_MESSAGE_CONTENT", False),

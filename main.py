@@ -1,4 +1,4 @@
-"""WALL-E: a private Discord companion bot that also uploads images and decals to a Roblox group."""
+"""UNIT-7: a private Discord companion bot that also uploads images and decals to a Roblox group."""
 
 import asyncio
 import hashlib
@@ -43,7 +43,7 @@ UPLOAD_LOG_CHANNEL = int(os.getenv("UPLOAD_LOG_CHANNEL_ID") or 15800521299793060
 ASSET_LOG_CHANNEL = int(os.getenv("ASSET_LOG_CHANNEL_ID") or 1580052133468700672)      # permanent asset record
 DEPLOY_LOG_CHANNEL = int(os.getenv("DEPLOY_LOG_CHANNEL_ID") or 1580052137667207281)      # redeployment notices
 UPLOAD_LOG_DELETE_SECONDS = float(os.getenv("UPLOAD_LOG_DELETE_SECONDS") or 30)
-FOOTER = "WALL-E • Asset Manager"
+FOOTER = "UNIT-7 • Asset Manager"
 WALLE_YELLOW = 0xF2B33D
 
 Image.MAX_IMAGE_PIXELS = MAX_PIXELS
@@ -66,7 +66,7 @@ class Bot(discord.Client):
     def __init__(self):
         super().__init__(
             intents=WallE.intents(walle_config, discord.Intents(guilds=True)),
-            chunk_guilds_at_startup=False,  # WALL-E fetches only the owner's member record
+            chunk_guilds_at_startup=False,  # UNIT-7 fetches only the owner's member record
             application_id=int(os.environ["DISCORD_CLIENT_ID"]),
             activity=discord.CustomActivity(name="🤖 booting up..."),  # replaced by the mood status
             status=discord.Status.online,
@@ -228,9 +228,9 @@ async def walle_welcome(guild: discord.Guild):
     if me is None:
         return
     role = next((r for r in me.roles if r.tags and r.tags.bot_id == bot.user.id), None)
-    if role and role.name != "WALL-E":
+    if role and role.name != "UNIT-7":
         try:
-            await role.edit(name="WALL-E", reason="WALL-E bot role")
+            await role.edit(name="UNIT-7", reason="UNIT-7 bot role")
         except discord.HTTPException:
             log.warning("Cannot rename managed bot role in guild %s", guild.id)
 
@@ -253,7 +253,7 @@ async def walle_welcome(guild: discord.Guild):
 
     for _, channel in candidates[:3]:
         try:
-            e = discord.Embed(title="🤖 WALL-E has rolled in!", description="*whirr* ...hi! I'll be over here sorting my treasures.", color=WALLE_YELLOW)
+            e = discord.Embed(title="🤖 UNIT-7 online", description="Systems online. Please hold your applause.", color=WALLE_YELLOW)
             await channel.send(embed=e, allowed_mentions=discord.AllowedMentions.none())
             return
         except discord.HTTPException:
@@ -275,11 +275,11 @@ async def on_guild_remove(guild):
 @bot.event
 async def on_ready():
     global guild_check_done
-    log.info("WALL-E ready as %s", bot.user)
+    log.info("UNIT-7 ready as %s", bot.user)
     try:
         await walle.on_ready()
     except Exception:
-        log.exception("WALL-E startup failed")
+        log.exception("UNIT-7 startup failed")
     # on_ready fires again on every gateway reconnect; only audit guilds once per process.
     if guild_check_done:
         return

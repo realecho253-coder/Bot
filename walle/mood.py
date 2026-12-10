@@ -1,13 +1,14 @@
-"""WALL-E's mood, shown as the bot's custom status ("Set your status" in Discord)."""
+"""UNIT-7's mood, shown as the bot's custom status ("Set your status" in Discord)."""
 
 import asyncio
 import logging
 import random
 import time
 from datetime import datetime
-from zoneinfo import ZoneInfo
 
 import discord
+
+from .config import OWNER_TZ
 
 log = logging.getLogger("walle.mood")
 
@@ -54,13 +55,10 @@ class MoodEngine:
         self._wake.set()
 
     def compute(self, now: float | None = None) -> tuple[str, str]:
-        """Pick a mood from what WALL-E knows. No API calls."""
+        """Pick a mood from what UNIT-7 knows. No API calls."""
         now = now or time.time()
         s = self.walle.store.state
-        try:
-            hour = datetime.now(ZoneInfo(self.config.timezone)).hour
-        except Exception:
-            hour = datetime.utcnow().hour
+        hour = datetime.now(OWNER_TZ).hour
         last_talk = max(s.last_user_message_at, s.last_bot_message_at)
         if s.session_started_at and now - s.session_started_at < 1800 and s.status != "offline":
             return "happy", "you just came back"
@@ -69,7 +67,7 @@ class MoodEngine:
         if 1 <= hour < 6:
             return "sleepy", "it's the middle of the night"
         if last_talk and now - last_talk >= self.config.idle_after:
-            return "lonely", "he hasn't heard from you in a while"
+            return "lonely", "it hasn't heard from you in a while"
         # Otherwise drift between idle moods, stable within each 2-hour block.
         return random.Random(int(now // 7200)).choice(IDLE_MOODS), "just robot things"
 

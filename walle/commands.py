@@ -1,4 +1,4 @@
-"""WALL-E slash commands: /ask, /mood, /status, /time."""
+"""UNIT-7 slash commands: /ask, /mood, /status, /time."""
 
 import re
 import time
@@ -11,9 +11,10 @@ from discord import app_commands
 
 from . import lines
 from .companion import human_duration
+from .config import OWNER_TZ
 
 WALLE_YELLOW = 0xF2B33D
-FOOTER = "WALL-E"
+FOOTER = "UNIT-7"
 STARTED = time.time()
 
 ABBREVIATIONS = {
@@ -71,17 +72,17 @@ def card(title: str, description: str = "") -> discord.Embed:
 
 
 def setup(tree: app_commands.CommandTree, walle, *, authorized, everywhere):
-    """Register WALL-E's commands. `authorized` and `everywhere` come from main.py."""
+    """Register UNIT-7's commands. `authorized` and `everywhere` come from main.py."""
 
-    @tree.command(name="ask", description="Ask WALL-E anything")
+    @tree.command(name="ask", description="Ask UNIT-7 anything")
     @everywhere
     @app_commands.describe(question="What do you want to ask?", private="Only you can see the answer")
     async def ask(i: discord.Interaction, question: app_commands.Range[str, 1, 1500], private: bool = False):
         if i.user.id != walle.owner_id:
-            await i.response.send_message(embed=card("*beep?*", "WALL-E only chats with his owner."), ephemeral=True)
+            await i.response.send_message(embed=card("Access denied", "UNIT-7 only takes assignments from its owner."), ephemeral=True)
             return
         if not walle.enabled:
-            await i.response.send_message(embed=card("WALL-E is offline", "His brain isn't connected (no Gemini key)."), ephemeral=True)
+            await i.response.send_message(embed=card("UNIT-7 is offline", "Its brain isn't connected (no Gemini key)."), ephemeral=True)
             return
         await i.response.defer(ephemeral=private, thinking=True)
         line = await walle.converse(question, where="through the /ask command")
@@ -91,16 +92,16 @@ def setup(tree: app_commands.CommandTree, walle, *, authorized, everywhere):
         await i.followup.send(line, ephemeral=private, allowed_mentions=discord.AllowedMentions.none())
         await walle.record(line)
 
-    @tree.command(name="mood", description="Show WALL-E's current mood")
+    @tree.command(name="mood", description="Show UNIT-7's current mood")
     @everywhere
     async def mood(i: discord.Interaction):
         if not await authorized(i):
             return
         if not walle.mood:
-            await i.followup.send(embed=card("🤖 Mood: unknown", "WALL-E's brain isn't connected."), ephemeral=True)
+            await i.followup.send(embed=card("🤖 Mood: unknown", "UNIT-7's brain isn't connected."), ephemeral=True)
             return
         m = walle.mood.describe()
-        e = card(f"{m['emoji']} WALL-E is feeling {m['label']}")
+        e = card(f"{m['emoji']} UNIT-7 is feeling {m['label']}")
         if m["status"]:
             e.add_field(name="Status", value=m["status"], inline=False)
         if m["reason"]:
@@ -109,13 +110,13 @@ def setup(tree: app_commands.CommandTree, walle, *, authorized, everywhere):
             e.add_field(name="Since", value=f"<t:{int(m['since'])}:R>", inline=False)
         await i.followup.send(embed=e, ephemeral=True)
 
-    @tree.command(name="status", description="Check on WALL-E")
+    @tree.command(name="status", description="Check on UNIT-7")
     @everywhere
     async def status(i: discord.Interaction):
         if not await authorized(i):
             return
         bot = i.client
-        e = card("🤖 WALL-E status")
+        e = card("🤖 UNIT-7 status")
         e.add_field(name="Uptime", value=human_duration(time.time() - STARTED))
         e.add_field(name="Ping", value=f"{round(bot.latency * 1000)} ms" if bot.latency == bot.latency else "—")
         e.add_field(name="Servers", value=str(len(bot.guilds)))
@@ -148,7 +149,7 @@ def setup(tree: app_commands.CommandTree, walle, *, authorized, everywhere):
     async def time_cmd(i: discord.Interaction, zone: str = ""):
         if not await authorized(i):
             return
-        tz, label = resolve_timezone(zone or walle.config.timezone)
+        tz, label = resolve_timezone(zone) if zone else (OWNER_TZ, "JST")
         now = datetime.now(tz)
         offset = now.strftime("%z")
         e = card(f"🕰️ {now.strftime('%H:%M')}", f"**{now.strftime('%A, %d %B %Y')}**\n{label} (UTC{offset[:3]}:{offset[3:]})")
