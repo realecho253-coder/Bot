@@ -26,6 +26,7 @@ JST = timezone(timedelta(hours=9), "JST")
 INSTANCE_ID = f"{os.getenv('RENDER_INSTANCE_ID') or 'local'}-{uuid.uuid4().hex[:8]}"
 
 COOLDOWN_ID = "discord_login_cooldown"
+ATTEMPT_ID = "discord_login_attempt"
 CLEARED_ID = "discord_login_cooldown_cleared"
 CLEAR_MIN_GAP = 1800.0   # a left-on CLEAR_SAVED_COOLDOWN switch clears at most once per 30 minutes
 LEASE_ID = "bot_instance_lease"
@@ -124,6 +125,13 @@ class Cooldown:
     async def save(self, until: float):
         await self.runtime.update_one({"_id": COOLDOWN_ID}, {"$max": {"until": until}}, upsert=True)
 
+    async def last_attempt(self) -> float:
+        record = await self.runtime.find_one({"_id": ATTEMPT_ID})
+        return float((record or {}).get("at", 0))
+
+    async def record_attempt(self):
+        await self.runtime.update_one({"_id": ATTEMPT_ID}, {"$set": {"at": self.clock()}}, upsert=True)
+
     async def clear_once(self, min_gap: float = CLEAR_MIN_GAP) -> bool:
         """Delete the saved cooldown (owner's explicit switch). Refuses if it was already cleared a moment
         ago, so a left-on switch can't wipe a fresh 429 that was saved right after the last login."""
@@ -178,12 +186,13 @@ class Supervisor:
 
     def __init__(self, bot, token: str, runtime, log: logging.Logger, after_ready=None, *,
                  lease_ttl: float = 90.0, lease_poll: float = 5.0, margin: float = 5.0, clear_cooldown: bool = False,
-                 clock=time.time):
+                 min_gap: float = 0.0, clock=time.time):
         self.bot, self.token, self.log, self.after_ready, self.clock = bot, token, log, after_ready, clock
         self.cooldown = Cooldown(runtime, clock)
         self.lease = Lease(runtime, ttl=lease_ttl, clock=clock)
         self.lease_poll = lease_poll
         self.margin = margin  # added to Discord's Retry-After; never subtracted
+        self.min_gap = min_gap  # least seconds between two login attempts, even across restarts
         self.clear_cooldown = clear_cooldown  # delete the saved cooldown once at startup (CLEAR_SAVED_COOLDOWN)
         self.shutdown = asyncio.Event()
         self.lost = asyncio.Event()
@@ -269,6 +278,8 @@ class Supervisor:
         while not self._stopping():
             try:
                 until = await self.cooldown.until()
+                if self.min_gap > 0:  # also keep a minimum gap since the last login attempt
+                    until = max(until, await self.cooldown.last_attempt() + self.min_gap)
             except Exception as exc:
                 self.log.warning("Cooldown storage unavailable (%s); login paused", type(exc).__name__)
                 self.state = "paused: cooldown storage unavailable"
@@ -279,7 +290,7 @@ class Supervisor:
                 return
             if until != shown:
                 shown = until
-                self.log.info("Discord login on hold until %s (%.0f seconds)", fmt_time(until), remaining)
+                self.log.info("Discord login on hold until %s (%.0f seconds): saved wait or minimum gap between attempts", fmt_time(until), remaining)
             self.state = f"cooldown until {fmt_time(until)}"
             await self._nap(min(remaining, 600))  # re-read now and then in case another instance extended it
 
@@ -350,6 +361,8 @@ class Supervisor:
                 return
             self.connected_at = 0.0
             try:
+                if self.min_gap > 0:
+                    await self.cooldown.record_attempt()  # counted before the request, so a crash can't skip it
                 await self._session()
                 if self._stopping():
                     return
@@ -413,3 +426,31 @@ class Supervisor:
                 self.lost.clear()
                 self._wake.clear()
                 self.bot.clear()  # re-open the client; loop back to re-acquire the lease
+
+
+# --- Request pacing ---------------------------------------------------------------------
+
+def install_pacer(http, min_interval: float):
+    """Space out the START of every Discord REST request by at least `min_interval` seconds.
+
+    discord.py already waits out Discord's per-route limits; this adds one global floor on top, so a
+    burst (many DMs, many deletes, a retry loop) can never become a flood. The request itself is not
+    serialized: only its start time is spaced, so slow requests don't block each other.
+    """
+    if min_interval <= 0 or getattr(http, "_paced", False):
+        return
+    original = http.request
+    lock = asyncio.Lock()
+    last = [0.0]
+
+    async def paced(route, **kwargs):
+        async with lock:
+            loop = asyncio.get_running_loop()
+            wait = last[0] + min_interval - loop.time()
+            if wait > 0:
+                await asyncio.sleep(wait)
+            last[0] = loop.time()
+        return await original(route, **kwargs)
+
+    http.request = paced
+    http._paced = True

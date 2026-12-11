@@ -19,7 +19,7 @@ from pymongo import AsyncMongoClient
 
 import chat_actions
 import servers as server_commands
-from lifecycle import INSTANCE_ID, Supervisor, retry_after
+from lifecycle import INSTANCE_ID, Supervisor, install_pacer, retry_after
 from uploadlog import AssetArchive, UploadLog
 from walle import WallE, WallEConfig
 from walle import commands as walle_commands
@@ -940,7 +940,11 @@ async def main():
     try:
         await prepare_database()  # 2. MongoDB
         clear = (os.getenv("CLEAR_SAVED_COOLDOWN") or "").strip().lower() in ("1", "true", "yes", "on")
-        supervisor = Supervisor(bot, os.environ["DISCORD_TOKEN"], db.runtime, log, after_ready=after_ready, clear_cooldown=clear)
+        min_gap = float(os.getenv("LOGIN_MIN_GAP_SECONDS") or 600)  # least time between two logins, across restarts
+        install_pacer(bot.http, float(os.getenv("DISCORD_MIN_REQUEST_INTERVAL") or 0.25))  # at most ~4 REST requests/s
+        supervisor = Supervisor(
+            bot, os.environ["DISCORD_TOKEN"], db.runtime, log, after_ready=after_ready, clear_cooldown=clear, min_gap=min_gap
+        )
         loop = asyncio.get_running_loop()
         for name in ("SIGTERM", "SIGINT"):  # Render sends SIGTERM on deploy: release the lease quickly
             try:
