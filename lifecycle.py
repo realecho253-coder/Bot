@@ -186,8 +186,9 @@ class Supervisor:
 
     def __init__(self, bot, token: str, runtime, log: logging.Logger, after_ready=None, *,
                  lease_ttl: float = 90.0, lease_poll: float = 5.0, margin: float = 5.0, clear_cooldown: bool = False,
-                 min_gap: float = 0.0, clock=time.time):
+                 min_gap: float = 0.0, on_stop=None, clock=time.time):
         self.bot, self.token, self.log, self.after_ready, self.clock = bot, token, log, after_ready, clock
+        self.on_stop = on_stop  # async callback: this process stopped serving on purpose (runs before the lease is released)
         self.cooldown = Cooldown(runtime, clock)
         self.lease = Lease(runtime, ttl=lease_ttl, clock=clock)
         self.lease_poll = lease_poll
@@ -419,6 +420,11 @@ class Supervisor:
             finally:
                 keeper.cancel()
                 await asyncio.gather(keeper, return_exceptions=True)
+                if self.on_stop is not None:
+                    try:
+                        await self.on_stop()  # before the release, so the next instance never sees a stale "unclean" mark
+                    except Exception:
+                        self.log.warning("on_stop hook failed", exc_info=True)
                 await self.lease.release()
             if self.shutdown.is_set():
                 return
