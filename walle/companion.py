@@ -70,6 +70,7 @@ class WallE:
         self._loaded = False
         self._fold_greeting = False  # a greeting was folded into a reply; mark it done once sent
         self.context_provider = None  # async () -> str with live bot data (set by main.py)
+        self.action_handler = None  # async (message) -> bool: uploads/shows assets from plain-language requests (set by main.py)
 
     # --- setup -----------------------------------------------------------------
 
@@ -341,6 +342,14 @@ class WallE:
 
     async def on_owner_message(self, message: discord.Message):
         """Owner DMed UNIT-7, or mentioned/replied to it in a server."""
+        if self.action_handler is not None and (message.guild is None or self.is_home(message.channel.id)):
+            # "upload this as a decal called X" / "show me my last decals": handled without the AI.
+            try:
+                if await self.action_handler(message):
+                    self._cancel_typing()  # answered directly; drop any pending typing reaction
+                    return
+            except Exception:
+                log.warning("Chat action failed", exc_info=True)
         text = self._message_text(message)
         if not text:
             # A server reply without a ping has no content unless the Message Content intent is on.

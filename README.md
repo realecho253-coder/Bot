@@ -6,12 +6,21 @@ A private Discord companion bot (UNIT-7) that also uploads images and decals to 
 
 | Command | What it does |
 | --- | --- |
-| `/decals` | Upload a PNG/JPEG (≤10 MB, ≤16 MP) as a group decal |
-| `/image` | Upload a PNG/JPEG as a group image |
-| `/list` | List tracked assets, 5 per page |
-| `/view` | Show one tracked asset |
+| `/decals` | Upload a PNG/JPEG (≤10 MB, ≤16 MP) as a group decal. Optional `name` (default: the file name) |
+| `/image` | Upload a PNG/JPEG as a group image. Optional `name` |
+| `/list` | List tracked assets with their pictures, 5 per page |
+| `/view` | Show one tracked asset with its picture |
 | `/edit` | Change a tracked asset's name or description |
 | `/delete` | Explains how to archive an asset in Creator Hub |
+
+### Plain-language requests (home channel and DMs)
+
+No slash command needed. Only the owner's messages count, and only a clear request acts:
+
+- **Upload:** attach a PNG/JPEG (up to 3) and say e.g. `upload this as a decal called Cool Cat`. Add `image` for an image, a name in quotes or after "called/named", and `open use` for Open Use access. With no type it becomes a decal and says so. A picture with ordinary chat is just chat.
+- **Show:** `show me my last 3 decals`, `show asset 123456789`, `show the image called "Sunset"`. The bot replies with the pictures (up to 5).
+- Pictures come from a small copy saved at upload time, so they show even while Roblox moderation is pending. Older assets use Roblox's own thumbnail.
+- In servers this only works in the home channel of a verified server.
 
 Only the user IDs in `ALLOWED` (in `main.py`) and `DISCORD_OWNER_ID` can use commands. The bot leaves servers added by anyone else. Access (Private / Open Use) is recorded but not applied — set it in Creator Hub.
 
