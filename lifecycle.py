@@ -23,7 +23,8 @@ import discord
 from pymongo.errors import DuplicateKeyError
 
 JST = timezone(timedelta(hours=9), "JST")
-INSTANCE_ID = f"{os.getenv('RENDER_INSTANCE_ID') or 'local'}-{uuid.uuid4().hex[:8]}"
+HOST_ID = os.getenv("RENDER_INSTANCE_ID") or None  # the same on every process started in one Render container
+INSTANCE_ID = f"{HOST_ID or 'local'}-{uuid.uuid4().hex[:8]}"
 
 COOLDOWN_ID = "discord_login_cooldown"
 ATTEMPT_ID = "discord_login_attempt"
@@ -148,23 +149,38 @@ class Cooldown:
 class Lease:
     """An expiring MongoDB lease. Whoever holds it may talk to Discord; everyone else waits."""
 
-    def __init__(self, runtime, owner: str = INSTANCE_ID, ttl: float = 90.0, clock=time.time):
+    def __init__(self, runtime, owner: str = INSTANCE_ID, ttl: float = 30.0, clock=time.time, host: str | None = HOST_ID):
         self.runtime = runtime
         self.owner = owner
         self.ttl = ttl
         self.clock = clock
+        self.host = host  # container id; a lease left by an earlier process in the same container is dead
 
     async def try_acquire(self) -> bool:
         now = self.clock()
+        free = [{"until": {"$lt": now}}, {"owner": self.owner}]
+        if self.host:
+            # A process that ran in this same container before us (hibernate/wake, crash restart) can no longer
+            # be alive, so its unexpired lease must not block us for the whole ttl.
+            free.append({"host": self.host})
         try:
             await self.runtime.update_one(
-                {"_id": LEASE_ID, "$or": [{"until": {"$lt": now}}, {"owner": self.owner}]},
-                {"$set": {"owner": self.owner, "until": now + self.ttl}},
+                {"_id": LEASE_ID, "$or": free},
+                {"$set": {"owner": self.owner, "host": self.host, "until": now + self.ttl}},
                 upsert=True,
             )
             return True
         except DuplicateKeyError:
             return False  # the document exists and somebody else holds an unexpired lease
+
+    async def holder(self) -> str:
+        """Who holds the lease and for how long, for the log. Never raises."""
+        try:
+            record = await self.runtime.find_one({"_id": LEASE_ID}) or {}
+            left = float(record.get("until", 0)) - self.clock()
+            return f"{record.get('owner')} (expires in {max(0.0, left):.0f}s)"
+        except Exception:
+            return "unknown"
 
     async def renew(self) -> bool:
         result = await self.runtime.update_one(
@@ -185,7 +201,7 @@ class Supervisor:
     """Owns the login loop. `bot` is a discord.Client; `after_ready` is optional startup work."""
 
     def __init__(self, bot, token: str, runtime, log: logging.Logger, after_ready=None, *,
-                 lease_ttl: float = 90.0, lease_poll: float = 5.0, margin: float = 5.0, clear_cooldown: bool = False,
+                 lease_ttl: float = 30.0, lease_poll: float = 5.0, margin: float = 5.0, clear_cooldown: bool = False,
                  min_gap: float = 0.0, on_stop=None, clock=time.time):
         self.bot, self.token, self.log, self.after_ready, self.clock = bot, token, log, after_ready, clock
         self.on_stop = on_stop  # async callback: this process stopped serving on purpose (runs before the lease is released)
@@ -242,7 +258,8 @@ class Supervisor:
                     self.lost.clear()
                     return True
                 if not announced:
-                    self.log.info("Another instance owns the bot lease; waiting (instance=%s)", INSTANCE_ID)
+                    self.log.info("Another instance owns the bot lease; waiting (instance=%s, holder=%s)",
+                                  INSTANCE_ID, await self.lease.holder())
                     announced = True
             except Exception as exc:
                 self.log.warning("Cannot reach MongoDB for the lease (%s); not logging in", type(exc).__name__)
