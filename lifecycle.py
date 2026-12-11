@@ -26,6 +26,8 @@ JST = timezone(timedelta(hours=9), "JST")
 INSTANCE_ID = f"{os.getenv('RENDER_INSTANCE_ID') or 'local'}-{uuid.uuid4().hex[:8]}"
 
 COOLDOWN_ID = "discord_login_cooldown"
+CLEARED_ID = "discord_login_cooldown_cleared"
+CLEAR_MIN_GAP = 1800.0   # a left-on CLEAR_SAVED_COOLDOWN switch clears at most once per 30 minutes
 LEASE_ID = "bot_instance_lease"
 FIRST_RETRY = 30.0          # seconds after the first non-429 failure
 MAX_RETRY = 900.0           # cap for non-429 failures
@@ -122,6 +124,16 @@ class Cooldown:
     async def save(self, until: float):
         await self.runtime.update_one({"_id": COOLDOWN_ID}, {"$max": {"until": until}}, upsert=True)
 
+    async def clear_once(self, min_gap: float = CLEAR_MIN_GAP) -> bool:
+        """Delete the saved cooldown (owner's explicit switch). Refuses if it was already cleared a moment
+        ago, so a left-on switch can't wipe a fresh 429 that was saved right after the last login."""
+        last = await self.runtime.find_one({"_id": CLEARED_ID})
+        if last and self.clock() - float(last.get("at", 0)) < min_gap:
+            return False
+        await self.runtime.delete_one({"_id": COOLDOWN_ID})
+        await self.runtime.update_one({"_id": CLEARED_ID}, {"$set": {"at": self.clock()}}, upsert=True)
+        return True
+
 
 # --- Single-instance lease ----------------------------------------------------------
 
@@ -165,12 +177,14 @@ class Supervisor:
     """Owns the login loop. `bot` is a discord.Client; `after_ready` is optional startup work."""
 
     def __init__(self, bot, token: str, runtime, log: logging.Logger, after_ready=None, *,
-                 lease_ttl: float = 90.0, lease_poll: float = 5.0, margin: float = 5.0, clock=time.time):
+                 lease_ttl: float = 90.0, lease_poll: float = 5.0, margin: float = 5.0, clear_cooldown: bool = False,
+                 clock=time.time):
         self.bot, self.token, self.log, self.after_ready, self.clock = bot, token, log, after_ready, clock
         self.cooldown = Cooldown(runtime, clock)
         self.lease = Lease(runtime, ttl=lease_ttl, clock=clock)
         self.lease_poll = lease_poll
         self.margin = margin  # added to Discord's Retry-After; never subtracted
+        self.clear_cooldown = clear_cooldown  # delete the saved cooldown once at startup (CLEAR_SAVED_COOLDOWN)
         self.shutdown = asyncio.Event()
         self.lost = asyncio.Event()
         self._wake = asyncio.Event()  # set by shutdown or a lost lease
@@ -301,6 +315,21 @@ class Supervisor:
         except Exception:
             self.log.warning("Optional startup work failed; the bot stays connected", exc_info=True)
 
+    async def _clear_saved_cooldown(self):
+        self.clear_cooldown = False  # once per process
+        try:
+            until = await self.cooldown.until()
+            if await self.cooldown.clear_once():
+                self.log.warning(
+                    "CLEAR_SAVED_COOLDOWN is on: deleted the saved Discord cooldown%s. Logging in now. Turn the setting "
+                    "off again, or every restart will ignore Discord's wait.",
+                    f" (it ran until {fmt_time(until)})" if until > self.clock() else "",
+                )
+            else:
+                self.log.warning("CLEAR_SAVED_COOLDOWN is on but the cooldown was already cleared in the last 30 minutes; keeping the current one")
+        except Exception as exc:
+            self.log.warning("Could not clear the saved cooldown (%s); keeping it", type(exc).__name__)
+
     async def _wait_forever(self, why: str):
         self.fatal = why
         self.state = f"stopped: {why}"
@@ -313,6 +342,8 @@ class Supervisor:
         fallback_429 = FALLBACK_429[0]
         if self.fatal:  # a bad token or denied access stays stopped until redeployed
             return await self._wait_forever(self.fatal)
+        if self.clear_cooldown:
+            await self._clear_saved_cooldown()
         while not self._stopping():
             await self._wait_cooldown()
             if self._stopping():

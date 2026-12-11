@@ -128,6 +128,7 @@ The bot needs **View Channel, Send Messages, Embed Links** in each of these chan
 
 - Slash commands are only re-uploaded when they change (a hash is stored in MongoDB).
 - If Discord (or Cloudflare) answers HTTP 429, the full `Retry-After` is saved in MongoDB and honored across restarts, redeploys and wake-ups. No Discord request is made while it runs, and if MongoDB can't be read the bot does not log in.
+- To skip a saved cooldown on purpose, set `CLEAR_SAVED_COOLDOWN=true` for one start (Render restarts when you change it). The bot deletes the saved wait and logs in at once; turn it off afterwards. It's risky if Discord is still blocking the IP. A left-on switch clears at most once per 30 minutes.
 - A MongoDB lease makes sure only one instance talks to Discord, so an old and a new Render instance never overlap. SIGTERM releases the lease straight away.
 - Login, the gateway and optional startup work (command sync, polling, Gemini) are separate stages: a failed command sync or a database hiccup no longer restarts the Discord login. discord.py handles normal gateway reconnects.
 - Failures are logged once with the stage, request path, status, Discord error code, `Retry-After`, scope, whether the reply was Discord JSON or Cloudflare HTML, the next attempt in UTC and JST, and the Render instance ID. Tokens and headers are never logged.

@@ -939,7 +939,8 @@ async def main():
     runner = await start_web()  # 1. health server first, so Render and the cron ping see 200 immediately
     try:
         await prepare_database()  # 2. MongoDB
-        supervisor = Supervisor(bot, os.environ["DISCORD_TOKEN"], db.runtime, log, after_ready=after_ready)
+        clear = (os.getenv("CLEAR_SAVED_COOLDOWN") or "").strip().lower() in ("1", "true", "yes", "on")
+        supervisor = Supervisor(bot, os.environ["DISCORD_TOKEN"], db.runtime, log, after_ready=after_ready, clear_cooldown=clear)
         loop = asyncio.get_running_loop()
         for name in ("SIGTERM", "SIGINT"):  # Render sends SIGTERM on deploy: release the lease quickly
             try:
