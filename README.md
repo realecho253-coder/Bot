@@ -124,6 +124,21 @@ The bot needs **View Channel, Send Messages, Embed Links** in each of these chan
 
 `render.yaml` defines a free web service with a `/health` endpoint. Free services sleep after ~15 minutes without web traffic, so ping `/health` every 10–14 minutes with a cron job. `/ready` returns 503 until the bot is logged in.
 
+## Crash recovery and alerts
+
+The bot watches itself, and tells you in a DM when something went wrong and then recovered, so you can look at the logs.
+
+- **Background tasks restart.** The Roblox poller and the deployment notice run under a supervisor. If one raises, it is restarted after 5 s, then 10, 20, ... up to 5 minutes, never in a tight loop. Restarting a task never logs in to Discord again.
+- **Every failure is saved** in MongoDB (`runtime` collection) as a short, deduplicated summary: what failed, where in the code, and a message with tokens and keys removed. Full tracebacks stay in the Render logs only.
+- **If the whole process dies**, a final report is saved before it exits. Render restarts the process, and the new run DMs you once it is back online. The login safeguards (saved cooldown, 10-minute gap between logins) still apply to that restart.
+- **Silent deaths are noticed too.** The bot writes a heartbeat every minute. If the next run finds the last one wasn't closed cleanly (a crash, a memory-limit kill, a platform restart), it reports that, with the last known memory use.
+- **Memory warning.** Above `MEMORY_WARN_MB` (default 400) you get one warning, repeated at most every 6 hours. Hosts kill processes that use too much memory, and nothing can be logged when that happens.
+- **Unexpected errors** in event handlers and slash commands, and errors nobody caught, are recorded as warnings. Normal errors (a Roblox HTTP error, a bad input) are not.
+- **DMs are batched and rate limited**: a task is only announced once its outcome is known (running again, or still failing after 3 crashes in a row), at most one DM per `ALERT_MIN_GAP_SECONDS` (default 1800) and `ALERT_MAX_PER_DAY` (default 6). If you can't be DMed, the alert is dropped instead of retried forever. The alert code never makes a Discord request when there is nothing to report.
+- **Limits:** the alert can only be sent once the bot is connected to Discord, so during a Discord or Cloudflare block it waits for the login. It can't catch what it can't see, such as the host being down.
+
+Settings: `CRASH_ALERTS` (default `true`), `ALERT_MIN_GAP_SECONDS`, `ALERT_MAX_PER_DAY`, `MEMORY_WARN_MB`. Invalid numbers in any optional setting fall back to the default (with a log line) instead of crashing the bot at startup.
+
 ## Avoiding Discord rate limits
 
 - Slash commands are only re-uploaded when they change (a hash is stored in MongoDB).

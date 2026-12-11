@@ -8,17 +8,19 @@ import logging
 import os
 import re
 import signal
+import sys
 import time
 from datetime import datetime, timezone
 
 import discord
-from aiohttp import ClientSession, ClientTimeout, FormData, web
+from aiohttp import ClientError, ClientSession, ClientTimeout, FormData, web
 from discord import app_commands
 from PIL import Image
 from pymongo import AsyncMongoClient
 
 import chat_actions
 import servers as server_commands
+from crashguard import CrashGuard, env_flag, env_number
 from lifecycle import INSTANCE_ID, Supervisor, install_pacer, retry_after
 from uploadlog import AssetArchive, UploadLog
 from walle import WallE, WallEConfig
@@ -29,7 +31,7 @@ log = logging.getLogger("walle.bot")
 
 # --- Configuration -----------------------------------------------------------
 
-OWNER = int(os.getenv("DISCORD_OWNER_ID") or 1219266886143967245)
+OWNER = env_number("DISCORD_OWNER_ID", 1219266886143967245, int, 1)
 ALLOWED = frozenset({OWNER, 1219266886143967245, 1356624733373857902})
 GROUP = int(os.environ["ROBLOX_GROUP_ID"])
 ROBLOX_KEY = os.environ["ROBLOX_API_KEY"]
@@ -42,10 +44,10 @@ MAX_PIXELS = 16_000_000
 POLL_INTERVAL = 300  # seconds between Roblox status checks
 INSTALL_WINDOW = 300  # seconds; how recent a bot_add audit entry must be on join
 AUDIT_RETRY_SECONDS = 86400  # after a 403 on the audit log, don't ask again for this long
-UPLOAD_LOG_CHANNEL = int(os.getenv("UPLOAD_LOG_CHANNEL_ID") or 1580052129979306088)    # live upload progress
-ASSET_LOG_CHANNEL = int(os.getenv("ASSET_LOG_CHANNEL_ID") or 1580052133468700672)      # permanent asset record
-DEPLOY_LOG_CHANNEL = int(os.getenv("DEPLOY_LOG_CHANNEL_ID") or 1580052137667207281)      # redeployment notices
-UPLOAD_LOG_DELETE_SECONDS = float(os.getenv("UPLOAD_LOG_DELETE_SECONDS") or 30)
+UPLOAD_LOG_CHANNEL = env_number("UPLOAD_LOG_CHANNEL_ID", 1580052129979306088, int, 1)    # live upload progress
+ASSET_LOG_CHANNEL = env_number("ASSET_LOG_CHANNEL_ID", 1580052133468700672, int, 1)      # permanent asset record
+DEPLOY_LOG_CHANNEL = env_number("DEPLOY_LOG_CHANNEL_ID", 1580052137667207281, int, 1)      # redeployment notices
+UPLOAD_LOG_DELETE_SECONDS = env_number("UPLOAD_LOG_DELETE_SECONDS", 30.0, float, 0)
 FOOTER = "UNIT-7 • Asset Manager"
 WALLE_YELLOW = 0xF2B33D
 
@@ -82,7 +84,13 @@ class Bot(discord.Client):
         # Local only: no Discord request here, so a failure can never be mistaken for a login failure.
         self.http_session = ClientSession(timeout=ClientTimeout(total=60))
 
+    async def on_error(self, event_method, *args, **kwargs):
+        """An event handler raised. discord.py keeps running; log it and leave a (deduplicated) crash report."""
+        log.exception("Unhandled error in %s", event_method)
+        await guard.record(f"event:{event_method}", sys.exc_info()[1], state="warning")
+
     async def close(self):
+        await guard.stop()
         for name in ("worker", "deploy_task"):
             task = getattr(self, name, None)
             if task is not None:
@@ -103,6 +111,30 @@ upload_log = UploadLog(bot, db, UPLOAD_LOG_CHANNEL, UPLOAD_LOG_DELETE_SECONDS)
 asset_log = AssetArchive(bot, ASSET_LOG_CHANNEL)
 walle = WallE(bot, db, OWNER, walle_config)
 walle.register()
+
+
+async def alert_owner(text: str):
+    """DM the owner a crash alert. True = sent, False = temporary failure (retry later), None = can't DM."""
+    try:
+        user = await dm_user(OWNER)
+        embed = discord.Embed(title="Heads up: there might be a problem", description=text[:3800], color=discord.Color.orange())
+        embed.set_footer(text=FOOTER)
+        await user.send(embed=embed)
+        return True
+    except (discord.Forbidden, discord.NotFound):
+        log.warning("Cannot DM the owner; dropping the crash alert")
+        return None
+    except discord.HTTPException:
+        return False
+
+
+guard = CrashGuard(
+    db.runtime, INSTANCE_ID, log, send=alert_owner, is_ready=bot.is_ready,
+    enabled=env_flag("CRASH_ALERTS", True),
+    min_gap=env_number("ALERT_MIN_GAP_SECONDS", 1800.0, float, 60),
+    max_per_day=env_number("ALERT_MAX_PER_DAY", 6, int, 1),
+    memory_warn_mb=env_number("MEMORY_WARN_MB", 400.0, float, 50),
+)
 
 
 async def sync_commands_if_changed():
@@ -152,10 +184,11 @@ async def after_ready():
         await walle.start()
     except Exception:
         log.warning("UNIT-7 state could not be loaded", exc_info=True)
+    await guard.start()  # heartbeat, memory watch, and the alert for a previous crash (if any)
     if bot.worker is None:
-        bot.worker = asyncio.create_task(poll())
+        bot.worker = guard.supervise("poll", poll)  # restarted with a growing delay if it ever dies
     if bot.deploy_task is None:
-        bot.deploy_task = asyncio.create_task(deployment_notice())
+        bot.deploy_task = guard.supervise("deployment_notice", deployment_notice)
     await sync_commands_with_retry()
 
 
@@ -871,6 +904,8 @@ async def on_command_error(i: discord.Interaction, exc):
         msg = str(original)[:300]
     else:
         msg = "An internal or external service error occurred. Try again later."
+        if not isinstance(original, (ClientError, asyncio.TimeoutError)):
+            await guard.record(f"command:{getattr(i.command, 'name', 'unknown')}", original, state="warning")
     if "<html" in msg.lower() or "<!doctype" in msg.lower():
         msg = "External API returned an HTML error page."
     try:
@@ -914,7 +949,7 @@ async def start_web():
     app.router.add_get("/ready", readiness)
     runner = web.AppRunner(app, access_log=None)
     await runner.setup()
-    await web.TCPSite(runner, "0.0.0.0", int(os.getenv("PORT", "10000"))).start()
+    await web.TCPSite(runner, "0.0.0.0", env_number("PORT", 10000, int, 1)).start()
     return runner
 
 
@@ -940,18 +975,25 @@ async def main():
     try:
         await prepare_database()  # 2. MongoDB
         clear = (os.getenv("CLEAR_SAVED_COOLDOWN") or "").strip().lower() in ("1", "true", "yes", "on")
-        min_gap = float(os.getenv("LOGIN_MIN_GAP_SECONDS") or 600)  # least time between two logins, across restarts
-        install_pacer(bot.http, float(os.getenv("DISCORD_MIN_REQUEST_INTERVAL") or 0.25))  # at most ~4 REST requests/s
+        min_gap = env_number("LOGIN_MIN_GAP_SECONDS", 600.0, float, 0)  # least time between two logins, across restarts
+        install_pacer(bot.http, env_number("DISCORD_MIN_REQUEST_INTERVAL", 0.25, float, 0))  # at most ~4 REST requests/s
         supervisor = Supervisor(
-            bot, os.environ["DISCORD_TOKEN"], db.runtime, log, after_ready=after_ready, clear_cooldown=clear, min_gap=min_gap
+            bot, os.environ["DISCORD_TOKEN"], db.runtime, log, after_ready=after_ready, clear_cooldown=clear,
+            min_gap=min_gap, on_stop=guard.mark_clean,
         )
         loop = asyncio.get_running_loop()
+        loop.set_exception_handler(guard.loop_handler)  # errors nobody caught become crash reports, not silence
         for name in ("SIGTERM", "SIGINT"):  # Render sends SIGTERM on deploy: release the lease quickly
             try:
                 loop.add_signal_handler(getattr(signal, name), supervisor.request_shutdown)
             except (NotImplementedError, RuntimeError):
                 pass
         await supervisor.run()  # 3-9. lease, cooldown, login, gateway, optional startup, keep the lease
+    except Exception as exc:
+        # A real crash: leave a report for the next run, then exit non-zero so the host restarts the process.
+        log.exception("The bot crashed")
+        await guard.record_fatal(exc)
+        raise
     finally:
         await runner.cleanup()
         await db.client.close()
