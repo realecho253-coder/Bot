@@ -32,7 +32,8 @@ log = logging.getLogger("walle.bot")
 # --- Configuration -----------------------------------------------------------
 
 OWNER = env_number("DISCORD_OWNER_ID", 1219266886143967245, int, 1)
-ALLOWED = frozenset({OWNER, 1219266886143967245, 1356624733373857902})
+# Only these two accounts can use any command or plain-language request. Nobody else, and nothing in the environment, can add to it.
+ALLOWED = frozenset({1219266886143967245, 1356624733373857902})
 GROUP = int(os.environ["ROBLOX_GROUP_ID"])
 ROBLOX_KEY = os.environ["ROBLOX_API_KEY"]
 ROBLOX_BASE = "https://apis.roblox.com/assets/v1/"
@@ -42,8 +43,6 @@ MAX_UPLOAD_BYTES = 10 * 1024 * 1024
 MONTHLY_UPLOAD_BUDGET = 500_000_000
 MAX_PIXELS = 16_000_000
 POLL_INTERVAL = 300  # seconds between Roblox status checks
-INSTALL_WINDOW = 300  # seconds; how recent a bot_add audit entry must be on join
-AUDIT_RETRY_SECONDS = 86400  # after a 403 on the audit log, don't ask again for this long
 UPLOAD_LOG_CHANNEL = env_number("UPLOAD_LOG_CHANNEL_ID", 1580052129979306088, int, 1)    # live upload progress
 ASSET_LOG_CHANNEL = env_number("ASSET_LOG_CHANNEL_ID", 1580052133468700672, int, 1)      # permanent asset record
 DEPLOY_LOG_CHANNEL = env_number("DEPLOY_LOG_CHANNEL_ID", 1580052137667207281, int, 1)      # redeployment notices
@@ -61,7 +60,6 @@ jobs = db.operations
 
 upload_lock = asyncio.Lock()
 dm_users: dict[int, discord.abc.User] = {}
-guild_check_done = False
 walle_config = WallEConfig.from_env()
 
 
@@ -277,52 +275,6 @@ async def notify(message, recipient=OWNER):
         return False
 
 
-# --- Guild install verification ----------------------------------------------
-
-async def find_installer(guild: discord.Guild, max_age=None):
-    """Return the ID of whoever added the bot, or None if unknown.
-
-    Raises discord.Forbidden if the bot cannot read the audit log.
-    """
-    async for entry in guild.audit_logs(limit=10, action=discord.AuditLogAction.bot_add):
-        if not entry.target or entry.target.id != bot.user.id:
-            continue
-        if max_age is not None and (datetime.now(timezone.utc) - entry.created_at).total_seconds() > max_age:
-            return None
-        return entry.user.id if entry.user else None
-    return None
-
-
-async def verify_guild(guild: discord.Guild, max_age=None, attempts=1):
-    installer = None
-    for attempt in range(attempts):
-        try:
-            installer = await find_installer(guild, max_age)
-        except discord.Forbidden:
-            # Without "View Audit Log" we cannot tell who installed the bot. Stay, but leave
-            # the server unverified: commands there are refused until it is verified.
-            # Remember the 403 so later starts don't ask again for a day.
-            log.warning("No audit log access in guild %s; leaving it unverified", guild.id)
-            await db.guild_installs.update_one({"_id": str(guild.id)}, {"$set": {"audit_denied_at": time.time()}}, upsert=True)
-            return
-        except discord.HTTPException:
-            log.warning("Audit log lookup failed in guild %s", guild.id)
-            return
-        if installer is not None or attempt == attempts - 1:
-            break
-        await asyncio.sleep(2)  # the audit entry can lag behind the join event
-
-    if installer in ALLOWED:
-        await db.guild_installs.update_one(
-            {"_id": str(guild.id)}, {"$set": {"installer": installer}, "$unset": {"audit_denied_at": ""}}, upsert=True
-        )
-        return True
-    log.info("Leaving guild %s: installer %s is not authorized", guild.id, installer)
-    await db.guild_installs.delete_one({"_id": str(guild.id)})
-    await guild.leave()
-    return False
-
-
 async def walle_welcome(guild: discord.Guild):
     me = guild.me
     if me is None:
@@ -363,34 +315,16 @@ async def walle_welcome(guild: discord.Guild):
 
 @bot.event
 async def on_guild_join(guild):
-    if await verify_guild(guild, max_age=INSTALL_WINDOW, attempts=3):
-        await walle_welcome(guild)
-
-
-@bot.event
-async def on_guild_remove(guild):
-    await db.guild_installs.delete_one({"_id": str(guild.id)})
+    await walle_welcome(guild)  # the bot never leaves a server by itself; commands are locked to ALLOWED users instead
 
 
 @bot.event
 async def on_ready():
-    global guild_check_done
     log.info("UNIT-7 ready as %s", bot.user)
     try:
         await walle.on_ready()
     except Exception:
         log.exception("UNIT-7 startup failed")
-    # on_ready fires again on every gateway reconnect; only audit guilds once per process.
-    if guild_check_done:
-        return
-    guild_check_done = True
-    for guild in list(bot.guilds):
-        record = await db.guild_installs.find_one({"_id": str(guild.id)})
-        if not record or record.get("installer") not in ALLOWED:
-            if record and time.time() - record.get("audit_denied_at", 0) < AUDIT_RETRY_SECONDS:
-                continue  # a recent 403 on the audit log; asking again would just fail again
-            await verify_guild(guild)
-            await asyncio.sleep(2)
 
 
 # --- Deployment notice ---------------------------------------------------------
@@ -469,11 +403,6 @@ async def authorized(i: discord.Interaction):
         await reply(i, "Access denied", "Only authorized accounts can use this app.", discord.Color.red())
         return False
     await i.response.defer(ephemeral=True, thinking=True)
-    if i.guild_id and i.is_guild_integration():
-        verified = await db.guild_installs.find_one({"_id": str(i.guild_id), "installer": {"$in": list(ALLOWED)}})
-        if not verified:
-            await reply(i, "Server not verified", "This server installation is not authorized.", discord.Color.red())
-            return False
     return True
 
 
@@ -697,12 +626,8 @@ walle.context_provider = bot_facts
 # --- Plain-language requests in the home channel / DMs --------------------------
 
 async def chat_allowed(message: discord.Message) -> bool:
-    """Same rules as the slash commands: an allowed user, and a verified server if it isn't a DM."""
-    if message.author.id not in ALLOWED:
-        return False
-    if message.guild is None:
-        return True
-    return bool(await db.guild_installs.find_one({"_id": str(message.guild.id), "installer": {"$in": list(ALLOWED)}}))
+    """Same rule as the slash commands: only the allowed users."""
+    return message.author.id in ALLOWED
 
 
 async def chat_send(message: discord.Message, title: str, text: str, color=discord.Color.blurple(),
@@ -886,7 +811,7 @@ async def delete(i: discord.Interaction, asset_id: str):
     )
 
 
-walle_commands.setup(tree, walle, authorized=authorized, everywhere=everywhere)
+walle_commands.setup(tree, walle, authorized=authorized, everywhere=everywhere, allowed=ALLOWED)
 server_commands.setup(tree, authorized=authorized, everywhere=everywhere, flavor=walle.flavor)
 
 

@@ -22,7 +22,7 @@ No slash command needed. Only the owner's messages count, and only a clear reque
 - Pictures come from a small copy saved at upload time, so they show even while Roblox moderation is pending. Older assets use Roblox's own thumbnail.
 - In servers this only works in the home channel of a verified server.
 
-Only the user IDs in `ALLOWED` (in `main.py`) and `DISCORD_OWNER_ID` can use commands. The bot leaves servers added by anyone else. Access (Private / Open Use) is recorded but not applied — set it in Creator Hub.
+Only the two user IDs in `ALLOWED` (in `main.py`) can use commands. The bot never leaves a server on its own; other people who add it just get "Access denied". Access (Private / Open Use) is recorded but not applied — set it in Creator Hub.
 
 ## Setup
 
@@ -33,7 +33,6 @@ Only the user IDs in `ALLOWED` (in `main.py`) and `DISCORD_OWNER_ID` can use com
 2. `pip install -r requirements.txt`
 3. `python main.py`
 
-Give the bot **View Audit Log** in each server so it can verify who installed it. Without it the server stays unverified and commands there are refused.
 
 ## UNIT-7 companion
 

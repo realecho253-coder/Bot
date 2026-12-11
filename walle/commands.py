@@ -71,15 +71,15 @@ def card(title: str, description: str = "") -> discord.Embed:
     return e
 
 
-def setup(tree: app_commands.CommandTree, walle, *, authorized, everywhere):
+def setup(tree: app_commands.CommandTree, walle, *, authorized, everywhere, allowed):
     """Register UNIT-7's commands. `authorized` and `everywhere` come from main.py."""
 
     @tree.command(name="ask", description="Ask UNIT-7 anything")
     @everywhere
     @app_commands.describe(question="What do you want to ask?", private="Only you can see the answer")
     async def ask(i: discord.Interaction, question: app_commands.Range[str, 1, 1500], private: bool = False):
-        if i.user.id != walle.owner_id:
-            await i.response.send_message(embed=card("Access denied", "UNIT-7 only takes assignments from its owner."), ephemeral=True)
+        if i.user.id not in allowed:
+            await i.response.send_message(embed=card("Access denied", "UNIT-7 only takes assignments from its operators."), ephemeral=True)
             return
         if not walle.enabled:
             await i.response.send_message(embed=card("UNIT-7 is offline", "Its brain isn't connected (no Gemini key)."), ephemeral=True)
