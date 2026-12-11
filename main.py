@@ -6,6 +6,7 @@ import io
 import json
 import logging
 import os
+import re
 import signal
 import time
 from datetime import datetime, timezone
@@ -16,6 +17,7 @@ from discord import app_commands
 from PIL import Image
 from pymongo import AsyncMongoClient
 
+import chat_actions
 import servers as server_commands
 from lifecycle import INSTANCE_ID, Supervisor, retry_after
 from uploadlog import AssetArchive, UploadLog
@@ -190,6 +192,29 @@ def asset_embed(row):
     e.set_footer(text=FOOTER)
     e.set_image(url=f"https://www.roblox.com/asset-thumbnail/image?assetId={aid}&width=420&height=420&format=png")
     return e
+
+
+def asset_card(row):
+    """(embed, file) for an asset. The picture is the preview saved at upload time, so it shows even
+    while Roblox moderation is pending; older assets fall back to Roblox's own thumbnail."""
+    e = asset_embed(row)
+    preview = row.get("preview")
+    if not preview:
+        return e, None
+    data = bytes(preview)
+    filename = f"{row['asset_id']}.{'png' if data[:4] == b'\x89PNG' else 'jpg'}"
+    e.set_image(url=f"attachment://{filename}")
+    return e, discord.File(io.BytesIO(data), filename=filename)
+
+
+def cards(rows):
+    embeds, files = [], []
+    for row in rows:
+        embed, file = asset_card(row)
+        embeds.append(embed)
+        if file is not None:
+            files.append(file)
+    return embeds, files
 
 
 async def reply(i: discord.Interaction, title, message, color=discord.Color.blurple(), flavor: str | None = None):
@@ -432,14 +457,29 @@ def read_image(data: bytes):
         raise ValueError("Invalid or oversized image.") from None
 
 
-async def upload(i: discord.Interaction, attachment: discord.Attachment, access: str, kind: str):
-    if not await authorized(i):
-        return
+def make_preview(data: bytes) -> bytes | None:
+    """A small picture (at most 256 px, under 200 KB) kept with the asset so it can always be shown."""
+    try:
+        with Image.open(io.BytesIO(data)) as im:
+            im.thumbnail((256, 256))
+            out = io.BytesIO()
+            if im.mode in ("RGBA", "LA", "P") and ("A" in im.getbands() or "transparency" in im.info):
+                im.convert("RGBA").save(out, "PNG", optimize=True)
+            else:
+                im.convert("RGB").save(out, "JPEG", quality=85, optimize=True)
+            return out.getvalue() if len(out.getvalue()) <= 200_000 else None
+    except Exception:
+        return None
+
+
+async def submit_upload(user_id: int, attachment: discord.Attachment, access: str, kind: str, name: str | None = None) -> str:
+    """Validate and send one image to Roblox. Returns the display name. Raises ValueError for user errors."""
     if not 0 < attachment.size <= MAX_UPLOAD_BYTES:
         raise ValueError("Maximum attachment size is 10 MB.")
 
     data = await attachment.read()
     fmt = read_image(data)
+    preview = make_preview(data)
 
     # Conservative monthly upload allowance. Counted only for valid images.
     month = datetime.now(timezone.utc).strftime("%Y-%m")
@@ -449,7 +489,7 @@ async def upload(i: discord.Interaction, attachment: discord.Attachment, access:
             raise ValueError("Monthly upload budget reached.")
         await db.usage.update_one({"_id": month}, {"$inc": {"bytes": attachment.size}}, upsert=True)
 
-    name = attachment.filename.rsplit(".", 1)[0][:50] or "Image"
+    name = chat_actions.clean_name(name, chat_actions.clean_name(attachment.filename.rsplit(".", 1)[0]))
     request = {
         "assetType": kind,
         "displayName": name,
@@ -463,7 +503,7 @@ async def upload(i: discord.Interaction, attachment: discord.Attachment, access:
     else:
         form.add_field("fileContent", data, filename="upload.jpg", content_type="image/jpeg")
 
-    log_info = {"name": name, "type": kind, "access": access, "user_id": i.user.id}
+    log_info = {"name": name, "type": kind, "access": access, "user_id": user_id}
     log_id = await upload_log.start(**log_info)
     try:
         result = await roblox("POST", "assets", data=form)
@@ -482,10 +522,18 @@ async def upload(i: discord.Interaction, attachment: discord.Attachment, access:
         {"operation": operation},
         {"$setOnInsert": {
             "operation": operation, "name": name, "type": kind, "requested_access": access,
-            "state": "pending", "group_id": GROUP, "recipient": i.user.id, "log_message_id": log_id,
+            "state": "pending", "group_id": GROUP, "recipient": user_id, "log_message_id": log_id,
+            **({"preview": preview} if preview else {}),
         }},
         upsert=True,
     )
+    return name
+
+
+async def upload(i: discord.Interaction, attachment: discord.Attachment, access: str, kind: str, name: str = ""):
+    if not await authorized(i):
+        return
+    name = await submit_upload(i.user.id, attachment, access, kind, name or None)
     await reply(
         i, "Upload submitted",
         f"**Name:** {name}\n**Requested access:** {access}\n**Status:** Processing\n"
@@ -517,6 +565,8 @@ async def check_operations():
                     "requested_access": job["requested_access"], "recipient": job.get("recipient", OWNER),
                 }
                 archive_info = {**log_info, "asset_id": aid, "group_id": GROUP}
+                if job.get("preview"):
+                    row["preview"] = job["preview"]
                 row["archive_message_id"] = await asset_log.post(**archive_info)
                 row["log_message_id"] = job.get("log_message_id")
                 await assets.update_one({"asset_id": aid}, {"$setOnInsert": row}, upsert=True)
@@ -525,7 +575,11 @@ async def check_operations():
                     f"Upload processed: {job['name']} — asset ID {aid}. Moderation is pending. "
                     f"Requested access: {job['requested_access']}. Set access in Creator Hub."
                 )
-            await jobs.update_one({"_id": job["_id"]}, {"$set": {"state": "notification", "message": message, "result": "failed" if result.get("error") else "ok"}})
+            await jobs.update_one(
+                {"_id": job["_id"]},
+                {"$set": {"state": "notification", "message": message, "result": "failed" if result.get("error") else "ok"},
+                 "$unset": {"preview": ""}},  # the asset row has its own copy now
+            )
         except Exception:
             log.warning("Operation polling failed; will retry", exc_info=True)
 
@@ -607,6 +661,108 @@ async def bot_facts() -> str:
 walle.context_provider = bot_facts
 
 
+# --- Plain-language requests in the home channel / DMs --------------------------
+
+async def chat_allowed(message: discord.Message) -> bool:
+    """Same rules as the slash commands: an allowed user, and a verified server if it isn't a DM."""
+    if message.author.id not in ALLOWED:
+        return False
+    if message.guild is None:
+        return True
+    return bool(await db.guild_installs.find_one({"_id": str(message.guild.id), "installer": {"$in": list(ALLOWED)}}))
+
+
+async def chat_send(message: discord.Message, title: str, text: str, color=discord.Color.blurple(),
+                    flavor: str | None = None, embeds=None, files=None):
+    if flavor:
+        line = await walle.flavor(flavor, title, text)
+        text = f"{text}\n\n*{line}*"
+    try:
+        await message.channel.send(
+            embeds=[panel(title, text, color)] + list(embeds or []), files=list(files or []),
+            reference=message, mention_author=False, allowed_mentions=discord.AllowedMentions.none(),
+        )
+    except discord.HTTPException as exc:
+        log.warning("Could not answer in the channel (HTTP %s)", exc.status)
+
+
+async def chat_upload(message: discord.Message, request: chat_actions.UploadRequest):
+    images = [a for a in message.attachments if chat_actions.is_image_attachment(a.filename, a.content_type)]
+    if not images:
+        await chat_send(message, "Nothing to upload", "I can only upload PNG or JPEG pictures. Attach one and ask again.",
+                        discord.Color.orange(), flavor="failure")
+        return
+    chosen = images[:chat_actions.MAX_FILES]
+    names = chat_actions.numbered_names(request.name, [a.filename for a in chosen])
+    done, problems = [], []
+    async with message.channel.typing():
+        for attachment, name in zip(chosen, names):
+            try:
+                done.append(await submit_upload(message.author.id, attachment, request.access, request.kind, name))
+            except ValueError as exc:
+                problems.append(f"{attachment.filename}: {exc}")
+            except Exception:
+                log.warning("Chat upload failed", exc_info=True)
+                problems.append(f"{attachment.filename}: the upload failed, try again later")
+    lines = []
+    if done:
+        lines.append(f"**{request.kind}{'s' if len(done) > 1 else ''}:** " + ", ".join(done))
+        lines.append(f"**Requested access:** {request.access}\n**Status:** Processing")
+        lines.append("Updates will arrive in the log channels and by DM. The bot does not change access; set it in Creator Hub.")
+    if request.kind_guessed:
+        lines.append("You didn't say decal or image, so I made it a decal. Say \"image\" next time if you want an image.")
+    if len(images) > len(chosen):
+        lines.append(f"I only take {chat_actions.MAX_FILES} pictures at a time; the rest were skipped.")
+    lines += [f"⚠️ {problem}" for problem in problems]
+    ok = bool(done)
+    await chat_send(message, "Upload submitted" if ok else "Upload failed", "\n".join(lines),
+                    discord.Color.orange() if ok else discord.Color.red(), flavor="success" if ok else "failure")
+
+
+async def chat_show(message: discord.Message, request: chat_actions.ShowRequest):
+    query: dict = {"group_id": GROUP}
+    if request.asset_ids:
+        query["asset_id"] = {"$in": request.asset_ids}
+    if request.kind:
+        query["type"] = request.kind
+    if request.name:
+        query["name"] = {"$regex": re.escape(request.name), "$options": "i"}
+    rows = await assets.find(query).sort("_id", -1).limit(request.count).to_list(length=request.count)
+    if not rows:
+        await chat_send(message, "Nothing found", "I couldn't find a matching asset. Try an asset ID, a name, or ask for the latest ones.",
+                        discord.Color.orange())
+        return
+    embeds, files = cards(rows)
+    await chat_send(message, "Your assets", f"Showing {len(rows)} matching asset{'s' if len(rows) != 1 else ''}.", embeds=embeds, files=files)
+
+
+async def chat_actions_handler(message: discord.Message) -> bool:
+    """Called for the owner's DMs and home-channel messages before the AI chats. True = handled here.
+
+    Only a clear request acts: an upload needs an attachment plus "upload"/"make this a decal" wording,
+    and showing needs a show verb plus an asset word. Everything else goes on to normal AI chat.
+    """
+    text = (message.content or "").strip()
+    if message.attachments:
+        request = chat_actions.parse_upload(text)
+        if request is None:
+            return False
+    else:
+        request = chat_actions.parse_show(text)
+        if request is None:
+            return False
+    if not await chat_allowed(message):
+        return False
+    if isinstance(request, chat_actions.UploadRequest):
+        await chat_upload(message, request)
+    else:
+        await chat_show(message, request)
+    return True
+
+
+walle.action_handler = chat_actions_handler
+
+
 # --- Slash commands ------------------------------------------------------------
 
 ACCESS_CHOICES = [
@@ -624,15 +780,17 @@ def everywhere(command):
 @tree.command(name="decals", description="Upload a group decal")
 @everywhere
 @app_commands.choices(access=ACCESS_CHOICES)
-async def decals(i: discord.Interaction, attachment: discord.Attachment, access: str):
-    await upload(i, attachment, access, "Decal")
+@app_commands.describe(attachment="PNG or JPEG", access="Requested access", name="Name for the decal (default: the file name)")
+async def decals(i: discord.Interaction, attachment: discord.Attachment, access: str, name: app_commands.Range[str, None, 50] = ""):
+    await upload(i, attachment, access, "Decal", name)
 
 
 @tree.command(name="image", description="Upload a group image")
 @everywhere
 @app_commands.choices(access=ACCESS_CHOICES)
-async def image(i: discord.Interaction, attachment: discord.Attachment, access: str):
-    await upload(i, attachment, access, "Image")
+@app_commands.describe(attachment="PNG or JPEG", access="Requested access", name="Name for the image (default: the file name)")
+async def image(i: discord.Interaction, attachment: discord.Attachment, access: str, name: app_commands.Range[str, None, 50] = ""):
+    await upload(i, attachment, access, "Image", name)
 
 
 @tree.command(name="list", description="List tracked group assets")
@@ -642,10 +800,11 @@ async def list_assets(i: discord.Interaction, page: app_commands.Range[int, 1, 1
         return
     rows = await assets.find({"group_id": GROUP}).sort("_id", -1).skip((page - 1) * 5).limit(5).to_list(length=5)
     if rows:
-        embeds = [panel("Asset library", f"Page {page}")] + [asset_embed(r) for r in rows]
+        shown, files = cards(rows)
+        embeds = [panel("Asset library", f"Page {page}")] + shown
     else:
-        embeds = [panel("Asset library", "No assets on this page.")]
-    await i.followup.send(embeds=embeds, ephemeral=True)
+        embeds, files = [panel("Asset library", "No assets on this page.")], []
+    await i.followup.send(embeds=embeds, files=files, ephemeral=True)
 
 
 @tree.command(name="view", description="View a tracked asset")
@@ -657,7 +816,8 @@ async def view(i: discord.Interaction, asset_id: str):
     row = await assets.find_one({"asset_id": asset_id, "group_id": GROUP})
     if not row:
         raise ValueError("Asset not found.")
-    await i.followup.send(embed=asset_embed(row), ephemeral=True)
+    embed, file = asset_card(row)
+    await i.followup.send(embed=embed, **({"file": file} if file else {}), ephemeral=True)
 
 
 @tree.command(name="edit", description="Edit tracked asset metadata")
