@@ -1,4 +1,4 @@
-"""UNIT-7's mood, shown as the bot's custom status ("Set your status" in Discord)."""
+"""R2-B0's mood, shown as the bot's custom status ("Set your status" in Discord)."""
 
 import asyncio
 import logging
@@ -55,7 +55,7 @@ class MoodEngine:
         self._wake.set()
 
     def compute(self, now: float | None = None) -> tuple[str, str]:
-        """Pick a mood from what UNIT-7 knows. No API calls."""
+        """Pick a mood from what R2-B0 knows. No API calls."""
         now = now or time.time()
         s = self.walle.store.state
         hour = datetime.now(OWNER_TZ).hour

@@ -1,4 +1,4 @@
-"""UNIT-7 settings, read from environment variables."""
+"""R2-B0 settings, read from environment variables."""
 
 import os
 from dataclasses import dataclass
@@ -61,11 +61,11 @@ class WallEConfig:
     gemini_min_interval: float  # minimum seconds between any two Gemini calls
     gemini_daily_limit: int     # hard cap on Gemini calls per UTC day
     history_turns: int          # conversation turns remembered for replies
-    home_channel_id: int        # server channel where UNIT-7 reads the owner's messages without a ping (0 = off)
+    home_channel_id: int        # server channel where R2-B0 reads the owner's messages without a ping (0 = off)
     chat_in_servers: bool       # answer the owner's @mentions / replies in servers
     message_content: bool       # privileged intent; read server replies sent without a ping
     max_reply_chars: int        # hard cap on any AI reply
-    mood_status: bool           # show UNIT-7's mood as the bot's custom status
+    mood_status: bool           # show R2-B0's mood as the bot's custom status
     mood_refresh: float         # regenerate the status text at least this often (seconds)
     mood_min_change: float      # never change the status more often than this (seconds)
 
